@@ -1,0 +1,31 @@
+--- a/mcu/esp32s3/library/fft.h
++++ b/mcu/esp32s3/library/fft.h
+@@ -1,3 +1,6 @@
+ #pragma once
+-#include <Arduino.h>
++#include <algorithm>
++#include <esp_timer.h>
+ #include "dsps_fft2r.h"
++template<class T> T constrain(T x,T lo,T hi){return std::max(lo,std::min(x,hi));}
++inline unsigned micros(){return (unsigned)esp_timer_get_time();}
+--- a/src/a34.h
++++ b/src/a34.h
+@@ -2,7 +2,7 @@
+ namespace a34 {
+ #include "../speakers/koyori/model/a34_weights.h"
+ constexpr int Max=96;
+-static float H[Max][96],T[Max][96],input[Max][18];
++EXT_RAM_BSS_ATTR static float H[Max][96],T[Max][96],input[Max][18];
+ static int duration[Max],phones,phone,frame;
+ static float points[5][76],pros[5][2];
+ static float fast[2][4][30],env[3][257];
+--- a/src/koyori.cpp
++++ b/src/koyori.cpp
+@@ -4,6 +4,7 @@
+ #include <cmath>
+ #include <cstring>
+ #include <cstdint>
++#include "esp_attr.h"
+ #if defined(ARDUINO_ARCH_ESP32) && defined(CONFIG_IDF_TARGET_ESP32S3) && __has_include("dsps_fft2r.h") && !defined(KOYORI_ESP_DSP)
+ #define KOYORI_ESP_DSP
+ #endif

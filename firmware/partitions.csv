@@ -1,0 +1,6 @@
+# Name,Type,SubType,Offset,Size,Flags
+nvs,data,nvs,0x9000,0x6000,
+phy_init,data,phy,0xF000,0x1000,
+factory,app,factory,0x10000,0x160000,
+model,data,spiffs,0x170000,0x544000,
+tiny_lm,data,0x43,0x6b4000,0x14c000,

@@ -1,0 +1,4 @@
+#pragma once
+#define LM_COMPRESSED_BYTES 1256196u
+#define LM_RAW_BYTES 3145648u
+#define LM_COMPRESSED_CRC 0x077053b7u

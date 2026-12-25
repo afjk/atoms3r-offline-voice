@@ -1,0 +1,16 @@
+.cache/
+.venv/
+firmware/Koyori/
+firmware/build/
+firmware/managed_components/
+firmware/sdkconfig
+firmware/sdkconfig.old
+models/
+*.bin
+*.zlib
+*.espdl
+*.safetensors
+*.wav
+*.log
+.DS_Store
+__pycache__/
