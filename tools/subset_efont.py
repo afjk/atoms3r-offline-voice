@@ -14,6 +14,7 @@ assert len(raw)==int(start.group(1))
 be=lambda b,i: int.from_bytes(b[i:i+2],'big')
 ascii_data=bytearray(); unicode_data=bytearray()
 wanted=set(range(0x3041,0x30a0))|set(range(0x30a0,0x3100))|set(range(0x3000,0x3040))|set(range(0xff01,0xff61))|{0x2026,0x25a1}
+wanted |= {ord(c) for c in "操作方法短押会話開始停止長秒顔文字切替"}
 allfound={}
 p=23
 while raw[p+1]:
@@ -35,7 +36,7 @@ h=bytearray(raw[:23])
 h[0]=len(allfound)%256;h[17:21]=bytes(4);h[21:23]=len(ascii_data).to_bytes(2,'big')
 sub=h+ascii_data+b'\0\4\xff\xff'+unicode_data
 assert len(sub)<14000
-assert all(ord(c) in allfound for c in 'こんにちは。おはようございます！きょうはいいてんきです？やったーっぁゃゅょゔ０１２')
+assert all(ord(c) in allfound for c in 'こんにちは。おはようございます！きょうはいいてんきです？やったーっぁゃゅょゔ０１２操作方法短押会話開始停止長秒顔文字切替')
 print('subset',len(sub),'glyphs',len(allfound))
 out=Path('firmware/main/efont_kana.h')
 out.write_text('// Subset of M5GFX efont-ja 12px. /efont/ copyright; see efont-COPYRIGHT.txt.\n#pragma once\n#include <stdint.h>\nstatic const uint8_t efont_kana_12[] = {\n'+''.join('    '+','.join(str(b) for b in sub[p:p+20])+',\n' for p in range(0,len(sub),20))+'};\n')

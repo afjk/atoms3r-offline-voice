@@ -74,6 +74,26 @@ static void semanticStatus(){
     printf("SEM_DONE\n");fflush(stdout);
 }
 static const lgfx::U8g2font kanaFont(efont_kana_12);
+// The face task acknowledges that its LCD transfer is finished before this
+// full-screen guide draws. Show it while models load, without starting the mic.
+static int64_t drawStartupGuide() {
+    face::setVisible(false);
+    M5.Display.startWrite();
+    M5.Display.fillScreen(TFT_BLACK);
+    M5.Display.setFont(&kanaFont); M5.Display.setTextSize(1);
+    M5.Display.setTextColor(TFT_CYAN); M5.Display.setCursor(4,8); M5.Display.print("操作方法");
+    M5.Display.drawFastHLine(4,23,120,TFT_DARKGREY);
+    M5.Display.setTextColor(TFT_GREEN); M5.Display.setCursor(4,31); M5.Display.print("短押し");
+    M5.Display.setTextColor(TFT_WHITE); M5.Display.setCursor(4,46); M5.Display.print("会話開始／停止");
+    M5.Display.drawFastHLine(4,65,120,TFT_DARKGREY);
+    M5.Display.setTextColor(TFT_GREEN); M5.Display.setCursor(4,74); M5.Display.print("長押し（0.8秒）");
+    M5.Display.setTextColor(TFT_WHITE); M5.Display.setCursor(4,90); M5.Display.print("顔／文字 切替");
+    M5.Display.setTextColor(TFT_LIGHTGREY); M5.Display.setCursor(4,111); M5.Display.print("まもなく かおへ");
+    M5.Display.endWrite(); M5.Display.display(); M5.Display.waitDMA(); M5.Display.waitDisplay();
+    auto now=esp_timer_get_time();
+    printf("STARTUP_GUIDE shown t_ms=%lld\n",(long long)(now/1000));fflush(stdout);
+    return now;
+}
 static std::string heardText,replyText,pendingReply,uiStatus,uiHint;
 static bool textMode=false;
 static unsigned uiPage=0;
@@ -481,12 +501,16 @@ static void toggleDisplay() {
     printf("UI_MODE %s\n",textMode?"text":"face");fflush(stdout);
 }
 static void task(void*) {
+    const int64_t guideShown=drawStartupGuide();
     semanticInit();
     printf("CHIBITALK BOOT model=%d PSRAM=%u\n",asr6_warmup(),(unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM)); fflush(stdout);
     std::vector<int16_t> stereo(cap*2); std::vector<float> mono(cap);
     show("Starting...","Loading AI");
     int64_t ready=esp_timer_get_time(); bool cached=prepareLM();printf("LM_PRELOAD ok=%d elapsed_ms=%lld psram=%u\n",cached,(long long)((esp_timer_get_time()-ready)/1000),(unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));fflush(stdout);
+    while(esp_timer_get_time()-guideShown<4500000) vTaskDelay(pdMS_TO_TICKS(20));
     show("Offline AI Talk","Press to start");
+    face::setVisible(true);
+    printf("STARTUP_GUIDE done elapsed_ms=%lld\n",(long long)((esp_timer_get_time()-guideShown)/1000));
     printf("UI_MODE face\n");fflush(stdout);
     ButtonGesture button;AutoCapture autoMic;bool handsFree=false;int64_t resumeAt=0;
     motion::Behavior body;motion::Vec accel{};bool imuSample=false;uint32_t lastImu=0,imuCount=0;
