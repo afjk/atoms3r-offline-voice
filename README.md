@@ -1,5 +1,7 @@
 # AtomS3R Offline Voice
 
+> このブランチ `experiment/animated-face` は表情・口パク版です。認識・返答の文字表示版は `main`（ローカルコミット `1688276`）に保存済みです。
+
 M5Stack **AtomS3R AI Chatbot Kit (K147)** の完全オフライン日本語音声会話の実験実装です。AtomS3R + Atomic Voice Base (ES8311) の内蔵マイク・スピーカーを利用します。Wi-Fi・クラウドAPI・PCへの常時接続は不要です。
 
 画面を押して話すと、発話終了を検出して認識・短い返答の生成・読み上げを行い、画面に **YOU**（認識）と **AI**（返信）を表示します。長い文字列はページを切り替えて表示します。
@@ -20,25 +22,28 @@ ESP32-S3の8 MiBフラッシュ / 8 MiB PSRAM構成で動作します。モデ�
 
 | 内容 | バイト |
 |---|---:|
-| アプリ（Koyori-TTSを含む） | 1,416,064 |
+| アプリ（Koyori-TTSを含む） | 1,413,616 |
 | chibi-ASR | 5,518,576 |
 | 対話モデル（圧縮） | 1,256,196 |
-| 合計 | 8,190,836（約7.81 MiB） |
+| 合計 | 8,188,388（約7.81 MiB） |
 
 ## 実機検証
 
 同じUSB入力音声2件で認識→返答生成→音声再生を確認。短いテキスト4件の返答生成はモデル常駐後0.25〜0.55秒、音声入力から最初の再生キュー投入までは約1.8〜2.4秒（録音・発話終了判定と実際のスピーカー遅延は含まない）。マイク入力の終了判定と再生も確認したが、認識精度の包括評価は未実施。短い日本語会話に限る実験版で、誤認識・不自然な返答があり、会話履歴は保持していません。
 
-画面は段階ごとに更新します。音声認識の確定直後にYOU欄だけを表示し、返答生成・音声合成の準備中はAI欄を空のままにします。最初の再生キュー投入直前にAI欄を表示します。実機で合成音声を使い、認識表示から返答表示まで495 ms、返答表示から再生キュー投入まで1 ms未満（ミリ秒刻みのログで同時刻）を確認しました。LCD転送完了と再生キュー投入のログによる計測で、物理画面・スピーカー出力時刻の目視／録音評価ではありません。
+### 表情と口パク
+待機時には自然な瞬き・視線、聴取時には目を大きくして視線と青いドット、考え中は上を向く視線と黄色いドット、音声を再生するときには実際の音量に追従する口の形を表示します。画面に認識・返答内容のテキストは出しません。
 
-段階表示の回帰試験: 対象機器を確認した上で、同じ合成音声（「おはようございます」、16 kHz/16-bit mono WAV、未同梱）を使って次を実行します。
+口パクは音声合成の開始タイマーではなく、ESP-IDFのI2S TX DMA EOFコールバックが実際に送出完了したPCMを計測し、4サンプルに1つ間引いた二乗平均を別タスクで読み取る方式です。マイクRXチャンネルのコールバックは変更しません。I2S DMAのバッファを確保／書き換えず、短いクリティカルセクションで計測値だけを受け渡します。画面タスクは目標30fps、PSRAMの16bitスプライトでまとめて転送します。既存モデル、音声合成・認識、VAD、押して話す操作を維持。再生キューの末尾まで送出してから終了します。
 
+実機検証（同じ合成音声入力1件）: 送出DMA442フレーム、有声音フレーム227、最初の有声音PCMから口の描画完了まで21ms、最後の有声音PCMから口の閉鎖まで47ms、画面タスク最大周期33ms、描画最大8.03ms。TTSは正常完了。USB合成音声投入から最初の再生キューまで1,871ms。これらはデバイス内部のDMA送出・描画完了ログの実測で、外部カメラやマイクによる物理画面／音響同期の実測ではありません。
+
+回帰試験（対象AtomS3RのMACを確認してから、同じ合成音声「おはようございます」、16 kHz/16-bit mono PCM WAV、未同梱）:
 ```sh
 pip install pyserial
-python3 tools/test_display_timing.py --port /dev/cu.usbmodem101 /path/to/ohayo-test.wav
+python3 tools/test_face_timing.py --port /dev/cu.usbmodem101 /path/to/ohayo-test.wav
 ```
-
-この試験は1回だけ音声再生を行います。
+この試験は一度だけ音声再生します。文字表示版の試験は `main` の `tools/test_display_timing.py` を使用してください。
 
 ## ビルド
 
@@ -51,8 +56,8 @@ pip install numpy==2.5.5
 bash tools/prepare.sh
 # ESP-IDF v5.5.5 の環境を有効化
 source /path/to/esp-idf/export.sh
-idf.py -C firmware build
-python3 tools/check_flash.py
+idf.py -C firmware -B "$PWD/firmware/build-face" build
+python3 tools/check_flash.py --build-dir firmware/build-face
 ```
 
 モデルのダウンロードと変換後のSHA-256を検証し、想定と異なる場合は停止します。変換器は元の6層4bit版、対話モデルはv0.8.1のW8を語彙・構造を変えずに行単位で再量子化しています。
@@ -70,17 +75,17 @@ test ! -e "$BACKUP"
 python -m esptool --chip esp32s3 --port "$PORT" read_flash 0x0 0x800000 "$BACKUP"
 wc -c "$BACKUP"
 # 8,388,608バイトであることを確認してから:
-python3 tools/check_flash.py
+python3 tools/check_flash.py --build-dir firmware/build-face
 python -m esptool --chip esp32s3 --port "$PORT" -b 460800 write_flash \
   --flash_mode dio --flash_freq 80m --flash_size 8MB \
-  0x0 firmware/build/bootloader/bootloader.bin \
-  0x8000 firmware/build/partition_table/partition-table.bin \
-  0x10000 firmware/build/atom_chibi_talk.bin \
+  0x0 firmware/build-face/bootloader/bootloader.bin \
+  0x8000 firmware/build-face/partition_table/partition-table.bin \
+  0x10000 firmware/build-face/atom_chibi_talk.bin \
   0x170000 models/chibi6.bin \
   0x6b4000 models/model-q3.zlib
 ```
 
-起動後、画面が「Press to talk」になったら、画面を押して日本語で話してください。使用中はUSB給電または適切な外部電源が必要です。
+起動後、待機の笑顔になったら、画面を押して日本語で話してください。使用中はUSB給電または適切な外部電源が必要です。
 
 ## 出典とライセンス
 

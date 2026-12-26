@@ -14,3 +14,5 @@ models/
 *.log
 .DS_Store
 __pycache__/
+
+firmware/build-face/
