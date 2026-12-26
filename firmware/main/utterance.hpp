@@ -45,8 +45,10 @@ public:
 
     // Seed the noise floor from the quietest retained pre-cue frame. A tap
     // or a consonant in one of the frames should not raise the threshold.
+    void automatic(bool enabled=true) {autoOnset=enabled;}
+
     void calibrate(const int16_t *stereo, int frames) {
-        float quietest = 400.f;
+        float quietest = 400.f, sumRms=0.f;
         float peak[2] = {};
         for (int i = 0; i < frames; ++i) {
             const auto *frame = stereo + 2 * i * samples;
@@ -54,11 +56,12 @@ public:
             peak[0] = std::max(peak[0], left);
             peak[1] = std::max(peak[1], right);
             quietest = std::min(quietest, std::max(left, right));
+            sumRms += std::max(left,right);
         }
         // A disconnected or DC-only microphone contributes no speech.
         channel = std::min(peak[0], peak[1]) < .05f * std::max(peak[0], peak[1])
                   ? int(peak[1] > peak[0]) : -1;
-        noise = std::clamp(quietest, 8.f, 240.f);
+        noise = autoOnset ? std::clamp(sumRms/std::max(1,frames),12.f,600.f) : std::clamp(quietest, 8.f, 240.f);
     }
 
     Result push(const int16_t *stereo, bool decoding = false) {
@@ -94,6 +97,7 @@ public:
         // Require a stronger onset, then keep softer syllables once speech starts.
         float threshold = onset ? std::max(18.f, noise * 1.22f)
                                     : std::max(std::clamp(noise * 4, 65.f, 250.f), noise * 2.35f);
+        if(autoOnset&&!onset)threshold=std::max(threshold,std::max(120.f,noise*4.5f));
 #ifdef K151_ASR12
         // In a noisy room a positive WebRTC vote can persist long after
         // speech. Require contrast with the pre-speech floor, bounded
@@ -204,6 +208,7 @@ public:
     // speaks immediately. Supply missing context in memory without delaying capture.
     int padSamples() const { return std::max(0, preRollFrames - onset) * samples; }
     float noiseRms() const { return noise; }
+    float levelRms() const { return level; }
     bool tailReady() const { return started() && seen - lastVoice >= tailFrames; }
     int endSample() const { return std::min(seen, lastVoice + tailFrames) * samples; }
     int remainingSeconds() const {
@@ -247,6 +252,7 @@ private:
 #endif
     float checking = 0.f;
     float noise = 12.f, level = 0;
+    bool autoOnset=false;
 };
 
 // The diagnostic replay follows the same block boundaries as the microphone.
