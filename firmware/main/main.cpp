@@ -13,7 +13,9 @@ extern "C" {
 #include "miniz.h"
 }
 #include "lm_model.h"
+#include "face_ui.hpp"
 #include "efont_kana.h"
+#include "button_gesture.hpp"
 #include "esp_partition.h"
 #include "esp_attr.h"
 #include "esp_heap_caps.h"
@@ -33,7 +35,8 @@ namespace {
 constexpr int rate=16000, block=4*Utterance::samples, cap=(Utterance::waitFrames+Utterance::maxVoiceFrames+12)*Utterance::samples;
 static int64_t turnEnd=0, firstQueue=0;
 static const lgfx::U8g2font kanaFont(efont_kana_12);
-static std::string heardText,replyText,uiStatus,uiHint;
+static std::string heardText,replyText,pendingReply,uiStatus,uiHint;
+static bool textMode=false;
 static unsigned uiPage=0;
 static int64_t uiChanged=0;
 static constexpr int charsPerLine=10,linesPerPanel=3;
@@ -83,7 +86,7 @@ static void drawTranscript() {
     M5.Display.display(); M5.Display.waitDMA(); M5.Display.waitDisplay();
     uiChanged=esp_timer_get_time();
 }
-void show(const char *status,const std::string &hint) {
+void showText(const char *status,const std::string &hint) {
     uiStatus=status;uiHint=hint;
     if(!std::all_of(uiHint.begin(),uiHint.end(),[](unsigned char c){return c<128;}))uiHint="";
     if(uiHint.size()>20)uiHint.resize(20);
@@ -95,16 +98,27 @@ static void tickTranscript() {
     if(pages>1) {++uiPage;drawTranscript();}
     else uiChanged=esp_timer_get_time();
 }
+void show(const char *status,const std::string& hint) {
+    if(textMode){showText(status,hint);return;}
+    using face::State;
+    if(!strcmp(status,"Listening...")) face::set(State::Listening);
+    else if(!strcmp(status,"Wait...")||!strcmp(status,"Recognizing...")||!strcmp(status,"Starting...")||!strcmp(status,"Thinking...")) face::set(State::Thinking);
+    else if(!strcmp(status,"MIC ERROR")||!strcmp(status,"Try again")||!strcmp(status,"Playback error")) face::set(State::Error);
+    else face::set(State::Idle);
+}
 static EXT_RAM_BSS_ATTR int16_t speak_buffers[3][1024];
 static unsigned speak_slot=0, speak_used=0;
 static bool replyAtFirstQueue=false;
 static void displayHeard(const std::string &text,bool thinking) {
-    heardText=text; replyText.clear();
+    heardText=text;replyText.clear();pendingReply.clear();
+    if(!textMode){face::set(thinking?face::State::Thinking:face::State::Idle);return;}
     show("Recognized",thinking?"Thinking...":"Press to talk");
     printf("DISPLAY_HEARD t_ms=%lld heard_pages=%u reply_pages=0\n",
-      (long long)(esp_timer_get_time()/1000),pagesFor(wrapText(heardText))); fflush(stdout);
+      (long long)(esp_timer_get_time()/1000),pagesFor(wrapText(heardText)));fflush(stdout);
 }
 static void displayReply(bool speaking) {
+    replyText=pendingReply;
+    if(!textMode)return;
     show(speaking?"Speaking...":"AI reply","");
     printf("DISPLAY_REPLY t_ms=%lld heard_pages=%u reply_pages=%u\n",
       (long long)(esp_timer_get_time()/1000),pagesFor(wrapText(heardText)),pagesFor(wrapText(replyText)));fflush(stdout);
@@ -113,9 +127,8 @@ static bool speak_flush() {
     if(!speak_used) return true;
     int64_t deadline=esp_timer_get_time()+2000000;
     while(M5.Speaker.isPlaying(0)>=2) { if(esp_timer_get_time()>deadline) return false; vTaskDelay(1); }
-    // The recognized text stays visible while generating the reply and
-    // preparing speech. Reveal the reply only as audio is about to play.
-    if(!firstQueue && replyAtFirstQueue) displayReply(true);
+    // The mouth will only open once the TX DMA reports spoken PCM.
+    if(!firstQueue){if(replyAtFirstQueue)displayReply(true);face::beginSpeech();}
     if(!M5.Speaker.playRaw(speak_buffers[speak_slot],speak_used,24000,false,1,0)) return false;
     if(!firstQueue) {
         firstQueue=esp_timer_get_time();
@@ -146,12 +159,14 @@ static bool configureMicCodec() {
     sw.restore(); return ok;
 }
 
-static bool echoSpeech(const std::string &text,bool displayAtSpeech=false) {
+static bool echoSpeech(const std::string &text,bool reveal=false) {
+    replyAtFirstQueue=reveal;
     if(text.empty()) return false;
+    face::prepareAudio();
     M5.Mic.end(); if(!M5.Speaker.begin()) return false;
     M5.Speaker.setVolume(120); if(!unmuteCodec()) { M5.Speaker.end(); return false; }
     static koyori::Voice voice; bool ok=true; speak_slot=0; speak_used=0;
-    const int64_t start=esp_timer_get_time(); firstQueue=0; replyAtFirstQueue=displayAtSpeech;
+    const int64_t start=esp_timer_get_time(); firstQueue=0;
     for(size_t pos=0;pos<text.size() && ok;) {
         size_t end=pos; int chars=0;
         while(end<text.size() && chars<16) { unsigned char c=text[end]; size_t len=c<0x80?1:c<0xe0?2:c<0xf0?3:4; if(end+len>text.size()) {ok=false;break;} end+=len; ++chars; }
@@ -171,7 +186,14 @@ static bool echoSpeech(const std::string &text,bool displayAtSpeech=false) {
     if(ok) ok=speak_flush();
     int64_t deadline=esp_timer_get_time()+2000000;
     while(ok && M5.Speaker.isPlaying(0)) { if(esp_timer_get_time()>deadline) {ok=false;break;} vTaskDelay(1); }
-    M5.Speaker.stop(0); M5.Speaker.end(); replyAtFirstQueue=false; printf("TTS %s elapsed_ms=%lld first_queue_ms=%lld endpoint_to_queue_ms=%lld\n",ok?"DONE":"ERROR",(long long)((esp_timer_get_time()-start)/1000),firstQueue?(long long)((firstQueue-start)/1000):-1LL,(firstQueue&&turnEnd)?(long long)((firstQueue-turnEnd)/1000):-1LL); fflush(stdout); return ok;
+    // isPlaying() refers to consumed source buffers, not the final I2S
+    // DMA frames. Let the existing hardware queue finish before stopping.
+    if(ok && firstQueue && face::observePlayback()) {
+        const auto c=M5.Speaker.config();
+        const size_t ms=(c.dma_buf_count*c.dma_buf_len*1000+c.sample_rate-1)/c.sample_rate;
+        vTaskDelay(pdMS_TO_TICKS(std::min<size_t>(ms+8,150)));
+    }
+    M5.Speaker.stop(0); M5.Speaker.end();face::finishSpeech(ok); printf("TTS %s elapsed_ms=%lld first_queue_ms=%lld endpoint_to_queue_ms=%lld\n",ok?"DONE":"ERROR",(long long)((esp_timer_get_time()-start)/1000),firstQueue?(long long)((firstQueue-start)/1000):-1LL,(firstQueue&&turnEnd)?(long long)((firstQueue-turnEnd)/1000):-1LL); fflush(stdout); return ok;
 }
 
 
@@ -226,11 +248,11 @@ static void converse(const std::string &question,bool speak) {
     displayHeard(question,true);
     std::string reply;
     if(lmReply(question,reply)) {
-        replyText=reply;
+        pendingReply=reply;
         const bool played=speak?echoSpeech(reply,true):(displayReply(false),true);
-        printf("DISPLAY_OK heard_pages=%u reply_pages=%u\n",pagesFor(wrapText(heardText)),pagesFor(wrapText(replyText)));fflush(stdout);
+        if(textMode){printf("DISPLAY_OK heard_pages=%u reply_pages=%u\n",pagesFor(wrapText(heardText)),pagesFor(wrapText(replyText)));fflush(stdout);}
         show(played?"Press to talk":"Playback error",played?"Ready":"Press again");
-    } else {show("Try again","Model error");}
+    } else show("Try again","Model error");
 }
 static void decode(const float *p,int n,bool speak) {
     char text[512]={}; int64_t t=esp_timer_get_time();
@@ -239,7 +261,7 @@ static void decode(const float *p,int n,bool speak) {
     printf("TEXT %s elapsed_ms=%lld %s\n",ok?"OK":"EMPTY",(long long)((esp_timer_get_time()-t)/1000),text); fflush(stdout);
     if(ok && speak) converse(text,true);
     else if(ok) displayHeard(text,false);
-    else {heardText.clear();replyText.clear();show("Try again","No recognition");}
+    else {heardText.clear();replyText.clear();pendingReply.clear();show("Try again","No recognition");}
 }
 static Utterance::Result vadFrames(Utterance &vad,const int16_t *stereo,int begin,int end) {
     auto r=Utterance::Result::More;
@@ -248,7 +270,7 @@ static Utterance::Result vadFrames(Utterance &vad,const int16_t *stereo,int begi
     return r;
 }
 static void micCapture(std::vector<int16_t>& stereo,std::vector<float>& mono) {
-    turnEnd=0; heardText.clear();replyText.clear();show("Wait...",""); M5.Speaker.end(); auto mc=M5.Mic.config(); mc.input_channel=m5::input_stereo; mc.sample_rate=rate; M5.Mic.config(mc);
+    turnEnd=0; heardText.clear();replyText.clear();pendingReply.clear();show("Wait...",""); M5.Speaker.end(); auto mc=M5.Mic.config(); mc.input_channel=m5::input_stereo; mc.sample_rate=rate; M5.Mic.config(mc);
     std::fill(stereo.begin(),stereo.end(),0);
     Utterance vad; if(!vad.init() || !M5.Mic.begin() || !configureMicCodec()) { M5.Mic.end(); show("MIC ERROR","Press again"); return; }
     auto queue=[&](int off) {return off+block<=cap && M5.Mic.record(stereo.data()+2*off,2*block,rate,true);};
@@ -283,17 +305,49 @@ static void micCapture(std::vector<int16_t>& stereo,std::vector<float>& mono) {
     decode(span.data,span.samples,true);
 }
 static bool readExact(uint8_t *p,size_t n) {size_t done=0;while(done<n){int got=usb_serial_jtag_read_bytes(p+done,n-done,pdMS_TO_TICKS(2000));if(got<=0)return false;done+=got;}return true;}
+static void toggleDisplay() {
+    if(!textMode){
+        face::setVisible(false); // ACK occurs only after any LCD transfer.
+        textMode=true;
+        M5.Display.setTextWrap(false);
+        show("Offline AI Talk","Hold: face");
+    }else{
+        textMode=false;
+        face::set(face::State::Idle);
+        face::setVisible(true);
+    }
+    printf("UI_MODE %s\n",textMode?"text":"face");fflush(stdout);
+}
 static void task(void*) {
     printf("CHIBITALK BOOT model=%d PSRAM=%u\n",asr6_warmup(),(unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM)); fflush(stdout);
     std::vector<int16_t> stereo(cap*2); std::vector<float> mono(cap);
     show("Starting...","Loading AI");
     int64_t ready=esp_timer_get_time(); bool cached=prepareLM();printf("LM_PRELOAD ok=%d elapsed_ms=%lld psram=%u\n",cached,(long long)((esp_timer_get_time()-ready)/1000),(unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));fflush(stdout);
     show("Offline AI Talk","Press to talk");
+    printf("UI_MODE face\n");fflush(stdout);
+    ButtonGesture button;
+    M5.update();button.resetAfterBusy(M5.BtnA.isPressed());
+    auto apply=[&](ButtonGesture::Action action){
+        if(action==ButtonGesture::Action::Toggle) toggleDisplay();
+        else if(action==ButtonGesture::Action::Talk){micCapture(stereo,mono);M5.update();button.resetAfterBusy(M5.BtnA.isPressed());}
+    };
     for(;;){
-        M5.update(); tickTranscript(); if(M5.BtnA.wasPressed()){micCapture(stereo,mono);continue;}
+        M5.update();
+        if(textMode)tickTranscript();
+        auto action=button.update(M5.BtnA.isPressed(),uint32_t(esp_timer_get_time()/1000));
+        if(action!=ButtonGesture::Action::None){apply(action);continue;}
         uint8_t h[4]; if(usb_serial_jtag_read_bytes(h,1,pdMS_TO_TICKS(20))!=1)continue;
-        if(h[0]=='M' && readExact(h+1,2) && !memcmp(h,"MIC",3))micCapture(stereo,mono);
-        else if(h[0]=='I' && readExact(h+1,3) && !memcmp(h,"INFO",4)){printf("READY model=%d psram=%u internal=%u\n",asr6_warmup(),(unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));fflush(stdout);}
+        if(h[0]=='B' && readExact(h+1,2) && !memcmp(h,"BTN",3)){
+            // USB synthetic button trace: exercise the actual reducer and mode
+            // dispatch. Does not replace physical switch testing.
+            uint8_t z[2];if(!readExact(z,2))continue;
+            unsigned len=z[0]|(z[1]<<8);
+            ButtonGesture simulated;
+            for(unsigned t=0;t<len;t+=20)apply(simulated.update(true,t));
+            apply(simulated.update(false,len));
+        }
+        else if(h[0]=='M' && readExact(h+1,2) && !memcmp(h,"MIC",3))micCapture(stereo,mono);
+        else if(h[0]=='I' && readExact(h+1,3) && !memcmp(h,"INFO",4)){printf("READY model=%d psram=%u internal=%u ui=%s\n",asr6_warmup(),(unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),textMode?"text":"face");fflush(stdout);}
         else if(h[0]=='O' && readExact(h+1,2) && !memcmp(h,"ONE",3)){asr6_threads(1);printf("THREADS 1\n");fflush(stdout);}
         else if(h[0]=='D' && readExact(h+1,2) && !memcmp(h,"DUO",3)){asr6_threads(2);printf("THREADS 2\n");fflush(stdout);}
         else if(h[0]=='L' && readExact(h+1,2) && !memcmp(h,"LMQ",3)){uint8_t len;if(!readExact(&len,1)||!len)continue;char q[256]={};if(readExact((uint8_t*)q,len))converse(q,false);}
@@ -306,11 +360,13 @@ static void task(void*) {
             turnEnd=esp_timer_get_time();
             decode(mono.data(),n,h[3]=='E');
         }
+        M5.update();button.resetAfterBusy(M5.BtnA.isPressed());
     }
 }
 }
 extern "C" void app_main(){
-    auto c=M5.config();c.fallback_board=m5::board_t::board_M5AtomS3R;c.external_speaker.atomic_spk=false;c.external_speaker.atomic_echo=true;c.internal_mic=true;M5.begin(c);M5.Speaker.end();M5.Display.setFont(&fonts::Font0);M5.Display.setTextSize(1);M5.Display.setTextWrap(false);
+    auto c=M5.config();c.fallback_board=m5::board_t::board_M5AtomS3R;c.external_speaker.atomic_spk=false;c.external_speaker.atomic_echo=true;c.internal_mic=true;M5.begin(c);M5.Speaker.end();
     usb_serial_jtag_driver_config_t config=USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();config.rx_buffer_size=16384;config.tx_buffer_size=8192;ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&config));usb_serial_jtag_vfs_use_driver();
+    ESP_ERROR_CHECK(face::start()?ESP_OK:ESP_FAIL);
     xTaskCreatePinnedToCore(task,"chibi",32768,nullptr,5,nullptr,0);
 }
