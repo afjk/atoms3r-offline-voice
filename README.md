@@ -1,6 +1,6 @@
 # AtomS3R Offline Voice
 
-> このブランチ `experiment/animated-face` は01 Soft companionの表情・口パク版です。認識・返答の文字表示版は [main](https://github.com/afjk/atoms3r-offline-voice/tree/main) にあります。現時点では別ビルドで、実機上での切り替えには対応していません。
+> このブランチは01 Soft companionの顔専用の旧版です。実機上で顔・文字を切り替えられる最新版は [main](https://github.com/afjk/atoms3r-offline-voice/tree/main)、文字専用の旧版は [experiment/text-display](https://github.com/afjk/atoms3r-offline-voice/tree/experiment/text-display) にあります。
 
 M5Stack **AtomS3R AI Chatbot Kit (K147)** の完全オフライン日本語音声会話の実験実装です。AtomS3R + Atomic Voice Base (ES8311) の内蔵マイク・スピーカーを利用します。Wi-Fi・クラウドAPI・PCへの常時接続は不要です。
 
@@ -43,7 +43,7 @@ ESP32-S3の8 MiBフラッシュ / 8 MiB PSRAM構成で動作します。モデ�
 pip install pyserial
 python3 tools/test_face_timing.py --port /dev/cu.usbmodem101 /path/to/ohayo-test.wav
 ```
-この試験は一度だけ音声再生します。文字表示版の試験は `main` の `tools/test_display_timing.py` を使用してください。
+この試験は一度だけ音声再生します。文字表示版の試験は `experiment/text-display` の `tools/test_display_timing.py` を使用してください。
 
 ## ビルド
 
