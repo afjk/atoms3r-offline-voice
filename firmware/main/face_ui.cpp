@@ -15,6 +15,7 @@
 namespace {
 using face::State;
 static std::atomic<uint32_t> requested{uint32_t(State::Idle)};
+static std::atomic<bool> visible{true},visibleAck{true};
 // ESP32-S3's C++ atomics are not guaranteed lock-free. Keep ISR/task
 // exchange in DRAM under a FreeRTOS spinlock instead of using libatomic.
 struct AudioStats {
@@ -127,6 +128,16 @@ static void uiTask(void*) {
   State rendered=State::Error;
   TickType_t wake=xTaskGetTickCount();
   for(;;) {
+    const bool showFace=visible.load(std::memory_order_acquire);
+    if(!showFace){
+      // Publish acknowledgment after any previous display transfer is complete.
+      visibleAck.store(false,std::memory_order_release);
+      previous=Pose{State::Error,99,99,0,0,99};
+      rendered=State::Error;lastTick=0;
+      vTaskDelayUntil(&wake,pdMS_TO_TICKS(33));
+      continue;
+    }
+    visibleAck.store(true,std::memory_order_release);
     const uint32_t t=timeUs();
     const State st=State(requested.load(std::memory_order_relaxed));
     const uint32_t phase=t/150000;
@@ -195,6 +206,10 @@ extern "C" esp_err_t __wrap_i2s_channel_enable(i2s_chan_handle_t handle){
 }
 namespace face {
 bool start(){return xTaskCreatePinnedToCore(uiTask,"face-ui",8192,nullptr,1,nullptr,1)==pdPASS;}
+void setVisible(bool enabled){
+  visible.store(enabled,std::memory_order_release);
+  while(visibleAck.load(std::memory_order_acquire)!=enabled) vTaskDelay(1);
+}
 void set(State state){
   if(requested.exchange(uint32_t(state),std::memory_order_relaxed)!=uint32_t(state)){
     printf("FACE_STATE state=%s t_ms=%lu\n",stateName(state),(unsigned long)(timeUs()/1000));fflush(stdout);
