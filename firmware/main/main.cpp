@@ -96,6 +96,14 @@ static int64_t drawStartupGuide() {
 }
 static std::string heardText,replyText,pendingReply,uiStatus,uiHint;
 static bool textMode=false;
+static micui::Control micControl;
+static micui::Phase uiMic=micui::Phase::Off;
+static uint16_t micColor(){
+    switch(uiMic){case micui::Phase::Ready:return TFT_GREEN;case micui::Phase::Preparing:return TFT_YELLOW;case micui::Phase::Capturing:return TFT_CYAN;default:return TFT_LIGHTGREY;}
+}
+static const char* micLabel(){
+    switch(uiMic){case micui::Phase::Ready:return "MIC READY - SPEAK";case micui::Phase::Preparing:return "MIC PREPARING";case micui::Phase::Capturing:return "MIC LISTENING";default:return "MIC OFF - PRESS";}
+}
 static unsigned uiPage=0;
 static int64_t uiChanged=0;
 static constexpr int charsPerLine=10,linesPerPanel=3;
@@ -139,12 +147,23 @@ static void drawTranscript() {
     M5.Display.drawFastHLine(0,63,128,TFT_DARKGREY);
     drawPanel("AI",reply,66,TFT_CYAN);
     M5.Display.setFont(&fonts::Font0); M5.Display.setTextSize(1);
-    M5.Display.setTextColor(TFT_LIGHTGREY);M5.Display.setCursor(4,119);M5.Display.print(uiHint.c_str());
+    M5.Display.setTextColor(micColor());M5.Display.setCursor(4,119);M5.Display.print(micLabel());
     M5.Display.endWrite();
     // Commit the LCD transfer before the next inference/playback stage.
     M5.Display.display(); M5.Display.waitDMA(); M5.Display.waitDisplay();
     uiChanged=esp_timer_get_time();
+    printf("TEXT_MIC mode=%s t_ms=%lld\n",micui::name(uiMic),(long long)(uiChanged/1000));fflush(stdout);
 }
+static void syncMic(){
+    const auto next=micControl.phase();
+    if(next==uiMic)return;
+    const bool wasCapturing=uiMic==micui::Phase::Capturing;
+    uiMic=next;face::setMic(next);
+    if(wasCapturing){face::set(face::State::Idle);if(textMode&&uiStatus=="Listening...")uiStatus="Offline AI Talk";}
+    if(textMode)drawTranscript();
+    printf("MIC_UI mode=%s enabled=%d\n",micui::name(next),micControl.enabled());fflush(stdout);
+}
+static void setHandsFree(bool on){micControl.enable(on);syncMic();}
 void showText(const char *status,const std::string &hint) {
     uiStatus=status;uiHint=hint;
     if(!std::all_of(uiHint.begin(),uiHint.end(),[](unsigned char c){return c<128;}))uiHint="";
@@ -378,16 +397,17 @@ static void finishCapture(Utterance &vad,const std::vector<int16_t>&stereo,std::
     decode(span.data,span.samples,true);
 }
 static void micCapture(std::vector<int16_t>& stereo,std::vector<float>& mono) {
+    micControl.manualPrep();syncMic();
     proactiveDue=0;turnEnd=0; heardText.clear();replyText.clear();pendingReply.clear();show("Wait...",""); M5.Speaker.end(); auto mc=M5.Mic.config(); mc.input_channel=m5::input_stereo; mc.sample_rate=rate; M5.Mic.config(mc);
     std::fill(stereo.begin(),stereo.end(),0);
-    Utterance vad; if(!vad.init() || !M5.Mic.begin() || !configureMicCodec()) { M5.Mic.end(); show("MIC ERROR","Press again"); return; }
+    Utterance vad; if(!vad.init() || !M5.Mic.begin() || !configureMicCodec()) { M5.Mic.end(); micControl.stopped();syncMic();show("MIC ERROR","Press again"); return; }
     auto queue=[&](int off) {return off+block<=cap && M5.Mic.record(stereo.data()+2*off,2*block,rate,true);};
     auto wait=[&](size_t outstanding) {int64_t deadline=esp_timer_get_time()+900000;while(M5.Mic.isRecording()>=outstanding) {if(esp_timer_get_time()>deadline)return false;vTaskDelay(1);}return true;};
     // Two independent queued requests maintain gap-free capture.
-    if(!queue(0)||!queue(block)||!wait(2)) {M5.Mic.end();show("MIC ERROR","Press again");return;}
+    if(!queue(0)||!queue(block)||!wait(2)) {M5.Mic.end();micControl.stopped();syncMic();show("MIC ERROR","Press again");return;}
     int consumed=0,queued=2*block,empty=0;
     vad.calibrate(stereo.data(),block/Utterance::samples);
-    show("Listening...","Speak now");printf("MIC_READY noise=%.1f\n",vad.noiseRms());fflush(stdout);
+    micControl.detected();syncMic();show("Listening...","Speak now");printf("MIC_READY noise=%.1f\n",vad.noiseRms());fflush(stdout);
     const int64_t captureStart=esp_timer_get_time();
     auto result=Utterance::Result::More;
     while(consumed+block<=cap && result==Utterance::Result::More) {
@@ -398,7 +418,7 @@ static void micCapture(std::vector<int16_t>& stereo,std::vector<float>& mono) {
         result=vadFrames(vad,stereo.data(),consumed,consumed+block);consumed+=block;
         if(!before && vad.started()) {printf("VAD_START elapsed_ms=%d\n",vad.analyzedMs());fflush(stdout);}
     }
-    turnEnd=esp_timer_get_time();M5.Mic.end();
+    turnEnd=esp_timer_get_time();M5.Mic.end();micControl.stopped();syncMic();
     if(result==Utterance::Result::Silence||!vad.started()) {printf("VAD_END no_speech elapsed_ms=%d\n",vad.analyzedMs());fflush(stdout);show("Try again","No speech");return;}
     if(result==Utterance::Result::Error) {printf("VAD_END error\n");show("MIC ERROR","Press again");return;}
     finishCapture(vad,stereo,mono,result,captureStart,empty);
@@ -414,7 +434,7 @@ struct AutoCapture {
     bool queue(int i){return M5.Mic.record(autoBlocks[i],block*2,rate,true);}
     void stop(){
         if(active)M5.Mic.end();
-        active=false;
+        active=false;micControl.stopped();syncMic();
     }
     bool resetVad(){vad=Utterance{};vad.automatic();return vad.init();}
     bool start(){
@@ -423,7 +443,7 @@ struct AutoCapture {
         M5.Speaker.end();
         auto mc=M5.Mic.config();mc.input_channel=m5::input_stereo;mc.sample_rate=rate;M5.Mic.config(mc);
         if(!resetVad()||!M5.Mic.begin()||!configureMicCodec()||!queue(0)||!queue(1)){
-            M5.Mic.end();retryAt=esp_timer_get_time()+1500000;printf("AUTO_MIC_ERROR\n");fflush(stdout);return false;
+            M5.Mic.end();micControl.stopped();syncMic();retryAt=esp_timer_get_time()+1500000;printf("AUTO_MIC_ERROR\n");fflush(stdout);return false;
         }
         active=true;next=count=0;warm=6;startedAt=lastBlock=esp_timer_get_time();
         printf("AUTO_READY muted=%d\n",quietOutput);fflush(stdout);return true;
@@ -461,7 +481,11 @@ struct AutoCapture {
         count+=consumed;
         if(!before&&vad.started()){
             onset=true;proactiveDue=0;heardText.clear();replyText.clear();pendingReply.clear();
+            micControl.detected();syncMic();
             show("Listening...","Speak now");printf("AUTO_VAD_START elapsed_ms=%d noise=%.1f level=%.1f\n",vad.analyzedMs(),vad.noiseRms(),vad.levelRms());fflush(stdout);
+        }
+        if(blockPrime&&!vad.started()&&result==Utterance::Result::More){
+            micControl.primed();syncMic();show("Offline AI Talk","Speak to talk");
         }
         if(result==Utterance::Result::Silence){
 #ifdef ATOM_HANDSFREE_QUIET_BOOT
@@ -512,7 +536,7 @@ static void task(void*) {
     face::setVisible(true);
     printf("STARTUP_GUIDE done elapsed_ms=%lld\n",(long long)((esp_timer_get_time()-guideShown)/1000));
     printf("UI_MODE face\n");fflush(stdout);
-    ButtonGesture button;AutoCapture autoMic;bool handsFree=false;int64_t resumeAt=0;
+    ButtonGesture button;AutoCapture autoMic;int64_t resumeAt=0;
     motion::Behavior body;motion::Vec accel{};bool imuSample=false;uint32_t lastImu=0,imuCount=0;
     auto imuType=M5.Imu.getType();
     printf("IMU_INIT enabled=%d type=%d\n",M5.Imu.isEnabled(),int(imuType));fflush(stdout);
@@ -522,8 +546,8 @@ static void task(void*) {
         autoMic.stop();bodyActivity();
         if(action==ButtonGesture::Action::Toggle) toggleDisplay();
         else if(action==ButtonGesture::Action::Talk){
-            handsFree=!handsFree;show(handsFree?"Offline AI Talk":"Mic paused",handsFree?"Speak to talk":"Press to resume");
-            printf("HANDS_FREE %d\n",handsFree);fflush(stdout);
+            setHandsFree(!micControl.enabled());show(micControl.enabled()?"Offline AI Talk":"Mic paused",micControl.enabled()?"Speak to talk":"Press to resume");
+            printf("HANDS_FREE %d\n",micControl.enabled());fflush(stdout);
         }
         resumeAt=esp_timer_get_time()+350000;bodyActivity();
     };
@@ -544,7 +568,7 @@ static void task(void*) {
             }
         }
         if(M5.BtnA.isPressed())autoMic.stop();
-        else if(handsFree&&esp_timer_get_time()>=resumeAt){
+        else if(micControl.enabled()&&esp_timer_get_time()>=resumeAt){
             autoMic.start();bool onset=false;
             if(autoMic.tick(stereo,mono,onset)){
                 bodyActivity();resumeAt=esp_timer_get_time()+350000;
@@ -552,18 +576,18 @@ static void task(void*) {
             }
             if(onset)bodyActivity();
         }
-        if(handsFree&&proactiveDue&&esp_timer_get_time()>=proactiveDue&&!M5.BtnA.isPressed()&&!autoMic.speech()){
+        if(micControl.enabled()&&proactiveDue&&esp_timer_get_time()>=proactiveDue&&!M5.BtnA.isPressed()&&!autoMic.speech()){
             autoMic.stop();bodyActivity();proactive(!quietOutput);bodyActivity();M5.update();button.resetAfterBusy(M5.BtnA.isPressed());resumeAt=esp_timer_get_time()+350000;continue;
         }
         uint8_t h[4]; if(usb_serial_jtag_read_bytes(h,1,pdMS_TO_TICKS(10))!=1)continue;
         autoMic.stop(); // USB diagnostics share the capture buffers.
         resumeAt=esp_timer_get_time()+350000;
         if(h[0]=='H'&&readExact(h+1,2)){
-            if(!memcmp(h,"HFA",3))handsFree=true;
-            else if(!memcmp(h,"HFS",3)){handsFree=false;proactiveDue=0;}
+            if(!memcmp(h,"HFA",3))setHandsFree(true);
+            else if(!memcmp(h,"HFS",3)){setHandsFree(false);proactiveDue=0;}
             else if(!memcmp(h,"HFM",3))quietOutput=true;
             else if(!memcmp(h,"HFU",3))quietOutput=false;
-            printf("HANDS_FREE %d muted=%d\n",handsFree,quietOutput);fflush(stdout);
+            printf("HANDS_FREE %d muted=%d\n",micControl.enabled(),quietOutput);fflush(stdout);
         }
         else
         if(h[0]=='B' && readExact(h+1,2) && !memcmp(h,"BTN",3)){

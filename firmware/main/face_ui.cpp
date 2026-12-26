@@ -15,6 +15,7 @@
 namespace {
 using face::State;
 static std::atomic<uint32_t> requested{uint32_t(State::Idle)};
+static std::atomic<uint32_t> micPhase{uint32_t(micui::Phase::Off)};
 static std::atomic<uint32_t> motionPose{(8u<<8)|(8u<<16)};
 static std::atomic<bool> visible{true},visibleAck{true};
 // ESP32-S3's C++ atomics are not guaranteed lock-free. Keep ISR/task
@@ -81,9 +82,9 @@ constexpr uint16_t rgb(uint8_t r,uint8_t g,uint8_t b) {
 constexpr uint16_t bg=rgb(6,16,21), head=rgb(20,35,49);
 constexpr uint16_t light=rgb(219,245,230), pupil=rgb(25,58,67);
 constexpr uint16_t blush=rgb(219,128,148), tongue=rgb(231,147,163);
-struct Pose{State state;int gazeX,gazeY,eyeH,open,dot;motion::Mode motion=motion::Mode::Idle;};
+struct Pose{State state;int gazeX,gazeY,eyeH,open,dot;motion::Mode motion=motion::Mode::Idle;micui::Phase mic=micui::Phase::Off;};
 static bool same(const Pose&a,const Pose&b){
-  return a.state==b.state&&a.gazeX==b.gazeX&&a.gazeY==b.gazeY&&a.eyeH==b.eyeH&&a.open==b.open&&a.dot==b.dot&&a.motion==b.motion;
+  return a.state==b.state&&a.gazeX==b.gazeX&&a.gazeY==b.gazeY&&a.eyeH==b.eyeH&&a.open==b.open&&a.dot==b.dot&&a.motion==b.motion&&a.mic==b.mic;
 }
 template<typename G> static void draw(G& g,const Pose& p){
   g.fillScreen(bg);
@@ -93,10 +94,17 @@ template<typename G> static void draw(G& g,const Pose& p){
       g.fillRoundRect(cx-17,54,35,4,2,light);
     }else{
       g.fillEllipse(cx,56,18,p.eyeH/2,light);
-      const int px=cx+p.gazeX,py=56+p.gazeY;
-      g.fillEllipse(px,py,8,12,pupil);
-      g.fillEllipse(px-2,py-4,2,3,rgb(255,250,250));
+      const int ph=std::clamp(p.eyeH/2-3,3,12);
+      const int px=cx+p.gazeX,py=56+std::clamp(p.gazeY,-p.eyeH/2+ph,p.eyeH/2-ph);
+      g.fillEllipse(px,py,8,ph,pupil);
+      g.fillEllipse(px-2,py-std::min(ph/2,4),2,std::min(ph/2,3),rgb(255,250,250));
     }
+  }
+  // Status cue remains visible even during motion-linked sleep/surprise.
+  if(p.state==State::Idle||p.state==State::Error){
+    if(p.mic==micui::Phase::Ready)g.fillCircle(64,19,5,rgb(105,237,148));
+    else if(p.mic==micui::Phase::Preparing)g.drawCircle(64,19,5,rgb(255,194,91));
+    else if(p.mic==micui::Phase::Off)g.fillRoundRect(59,18,10,3,1,rgb(105,128,135));
   }
   g.fillEllipse(19,83,9,4,blush);
   g.fillEllipse(109,83,9,4,blush);
@@ -150,7 +158,10 @@ static void uiTask(void*) {
     if(int32_t(t-nextBlink)>=0){blinkEnd=t+115000;nextBlink=t+3100000+(t%1700000);}
     const bool blink=blinkEnd&&int32_t(blinkEnd-t)>0;
     Pose p{st,0,0,blink?4:44,0,-1};
+    p.mic=micui::Phase(micPhase.load(std::memory_order_relaxed));
     if(st==State::Idle){
+      if(!blink&&p.mic==micui::Phase::Off)p.eyeH=22;
+      else if(!blink&&p.mic==micui::Phase::Preparing)p.eyeH=32;
       uint32_t m=motionPose.load(std::memory_order_relaxed);p.motion=motion::Mode(m&255);
       p.gazeX=int((m>>8)&255)-8;p.gazeY=int((m>>16)&255)-8;
       if(p.motion==motion::Mode::Sleep){p.eyeH=4;p.gazeX=p.gazeY=0;}
@@ -195,6 +206,7 @@ static void uiTask(void*) {
         }
         rendered=st;
       }
+      if(p.mic!=previous.mic||previous.gazeX==99){printf("FACE_MIC mode=%s state=%s t_ms=%lu\n",micui::name(p.mic),stateName(st),(unsigned long)(end/1000));fflush(stdout);}
       if(p.motion!=previous.motion){printf("FACE_MOTION state=%s t_ms=%lu\n",motion::name(p.motion),(unsigned long)(end/1000));fflush(stdout);}
       previous=p;
     }
@@ -229,6 +241,7 @@ void set(State state){
     printf("FACE_STATE state=%s t_ms=%lu\n",stateName(state),(unsigned long)(timeUs()/1000));fflush(stdout);
   }
 }
+void setMic(micui::Phase phase){micPhase.store(uint32_t(phase),std::memory_order_relaxed);}
 void setMotion(motion::Pose p){
   const uint32_t packed=uint32_t(p.mode)|(uint32_t(int(p.gazeX)+8)<<8)|(uint32_t(int(p.gazeY)+8)<<16);
   motionPose.store(packed,std::memory_order_relaxed);
