@@ -16,6 +16,7 @@ extern "C" {
 #include "face_ui.hpp"
 #include "efont_kana.h"
 #include "button_gesture.hpp"
+#include "recent_dialogue.hpp"
 #include "esp_partition.h"
 #include "esp_attr.h"
 #include "esp_heap_caps.h"
@@ -34,6 +35,7 @@ void asr6_threads(int);
 namespace {
 constexpr int rate=16000, block=4*Utterance::samples, cap=(Utterance::waitFrames+Utterance::maxVoiceFrames+12)*Utterance::samples;
 static int64_t turnEnd=0, firstQueue=0;
+static RecentDialogue memory;
 static const lgfx::U8g2font kanaFont(efont_kana_12);
 static std::string heardText,replyText,pendingReply,uiStatus,uiHint;
 static bool textMode=false;
@@ -217,13 +219,16 @@ static bool prepareLM() {
     if(!lmResident) {releaseLM();printf("LM_ERROR load %zu\n",out);return false;}
     return true;
 }
-static bool lmReply(const std::string &question, std::string &answer) {
+static bool lmReply(const std::string &question, std::string &answer,bool context=false) {
     const int64_t begin=esp_timer_get_time();
     const bool cached=lmResident!=nullptr;
     if(!prepareLM()) return false;
     klm *m=lmResident; klm_reset(m);
     const int64_t ready=esp_timer_get_time();
     int ids[82],n=klm_encode(m,question.c_str(),ids,82),token=-1,count=0;char response[384]={};
+    // The model has 96 positions. Keep 40 response tokens available when
+    // history is added; oversized/unsupported history falls back to current text.
+    if(context&&(n<0||n>56)) {printf("MEMORY_CONTEXT skipped tokens=%d\n",n);fflush(stdout);return false;}
     int64_t first=ready;
     if(n>0) {
         int i=0;
@@ -247,9 +252,19 @@ static bool lmReply(const std::string &question, std::string &answer) {
 static void converse(const std::string &question,bool speak) {
     displayHeard(question,true);
     std::string reply;
-    if(lmReply(question,reply)) {
+    auto p=memory.plan(question);
+    printf("MEMORY use=%s available=%d\n",RecentDialogue::kind(p.use),memory.available());fflush(stdout);
+    bool ok=false;
+    if(p.use==RecentDialogue::Use::RecallUser||p.use==RecentDialogue::Use::RecallAssistant||p.use==RecentDialogue::Use::NoHistory){
+        reply=p.text;ok=true;printf("MEMORY_REPLY %s\n",reply.c_str());fflush(stdout);
+    }else if(p.use==RecentDialogue::Use::Context){
+        ok=lmReply(p.text,reply,true);
+        if(!ok){printf("MEMORY_CONTEXT fallback\n");fflush(stdout);ok=lmReply(question,reply);}
+    }else ok=lmReply(question,reply);
+    if(ok) {
         pendingReply=reply;
         const bool played=speak?echoSpeech(reply,true):(displayReply(false),true);
+        if(played)memory.remember(question,reply);
         if(textMode){printf("DISPLAY_OK heard_pages=%u reply_pages=%u\n",pagesFor(wrapText(heardText)),pagesFor(wrapText(replyText)));fflush(stdout);}
         show(played?"Press to talk":"Playback error",played?"Ready":"Press again");
     } else show("Try again","Model error");
@@ -346,6 +361,7 @@ static void task(void*) {
             for(unsigned t=0;t<len;t+=20)apply(simulated.update(true,t));
             apply(simulated.update(false,len));
         }
+        else if(h[0]=='C' && readExact(h+1,2) && !memcmp(h,"CLR",3)){memory.clear();printf("MEMORY_CLEARED\n");fflush(stdout);}
         else if(h[0]=='M' && readExact(h+1,2) && !memcmp(h,"MIC",3))micCapture(stereo,mono);
         else if(h[0]=='I' && readExact(h+1,3) && !memcmp(h,"INFO",4)){printf("READY model=%d psram=%u internal=%u ui=%s\n",asr6_warmup(),(unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),textMode?"text":"face");fflush(stdout);}
         else if(h[0]=='O' && readExact(h+1,2) && !memcmp(h,"ONE",3)){asr6_threads(1);printf("THREADS 1\n");fflush(stdout);}
