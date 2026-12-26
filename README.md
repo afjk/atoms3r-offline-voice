@@ -1,5 +1,7 @@
 # AtomS3R Offline Voice
 
+> このブランチは文字表示版です。表情・口パク版（01 Soft companion）は [experiment/animated-face](https://github.com/afjk/atoms3r-offline-voice/tree/experiment/animated-face) を使用してください。現時点では別ビルドで、実機上での切り替えには対応していません。
+
 M5Stack **AtomS3R AI Chatbot Kit (K147)** の完全オフライン日本語音声会話の実験実装です。AtomS3R + Atomic Voice Base (ES8311) の内蔵マイク・スピーカーを利用します。Wi-Fi・クラウドAPI・PCへの常時接続は不要です。
 
 画面を押して話すと、発話終了を検出して認識・短い返答の生成・読み上げを行い、画面に **YOU**（認識）と **AI**（返信）を表示します。長い文字列はページを切り替えて表示します。
