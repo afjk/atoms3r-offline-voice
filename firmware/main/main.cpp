@@ -79,6 +79,8 @@ static void drawTranscript() {
     M5.Display.setFont(&fonts::Font0); M5.Display.setTextSize(1);
     M5.Display.setTextColor(TFT_LIGHTGREY);M5.Display.setCursor(4,119);M5.Display.print(uiHint.c_str());
     M5.Display.endWrite();
+    // Commit the LCD transfer before the next inference/playback stage.
+    M5.Display.display(); M5.Display.waitDMA(); M5.Display.waitDisplay();
     uiChanged=esp_timer_get_time();
 }
 void show(const char *status,const std::string &hint) {
@@ -95,12 +97,30 @@ static void tickTranscript() {
 }
 static EXT_RAM_BSS_ATTR int16_t speak_buffers[3][1024];
 static unsigned speak_slot=0, speak_used=0;
+static bool replyAtFirstQueue=false;
+static void displayHeard(const std::string &text,bool thinking) {
+    heardText=text; replyText.clear();
+    show("Recognized",thinking?"Thinking...":"Press to talk");
+    printf("DISPLAY_HEARD t_ms=%lld heard_pages=%u reply_pages=0\n",
+      (long long)(esp_timer_get_time()/1000),pagesFor(wrapText(heardText))); fflush(stdout);
+}
+static void displayReply(bool speaking) {
+    show(speaking?"Speaking...":"AI reply","");
+    printf("DISPLAY_REPLY t_ms=%lld heard_pages=%u reply_pages=%u\n",
+      (long long)(esp_timer_get_time()/1000),pagesFor(wrapText(heardText)),pagesFor(wrapText(replyText)));fflush(stdout);
+}
 static bool speak_flush() {
     if(!speak_used) return true;
     int64_t deadline=esp_timer_get_time()+2000000;
     while(M5.Speaker.isPlaying(0)>=2) { if(esp_timer_get_time()>deadline) return false; vTaskDelay(1); }
+    // The recognized text stays visible while generating the reply and
+    // preparing speech. Reveal the reply only as audio is about to play.
+    if(!firstQueue && replyAtFirstQueue) displayReply(true);
     if(!M5.Speaker.playRaw(speak_buffers[speak_slot],speak_used,24000,false,1,0)) return false;
-    if(!firstQueue) firstQueue=esp_timer_get_time();
+    if(!firstQueue) {
+        firstQueue=esp_timer_get_time();
+        printf("TTS_FIRST_QUEUE t_ms=%lld\n",(long long)(firstQueue/1000));fflush(stdout);
+    }
     speak_slot=(speak_slot+1)%3; speak_used=0; return true;
 }
 static bool speak_sink(const int16_t* p,int n) {
@@ -126,12 +146,12 @@ static bool configureMicCodec() {
     sw.restore(); return ok;
 }
 
-static bool echoSpeech(const std::string &text) {
+static bool echoSpeech(const std::string &text,bool displayAtSpeech=false) {
     if(text.empty()) return false;
     M5.Mic.end(); if(!M5.Speaker.begin()) return false;
     M5.Speaker.setVolume(120); if(!unmuteCodec()) { M5.Speaker.end(); return false; }
     static koyori::Voice voice; bool ok=true; speak_slot=0; speak_used=0;
-    const int64_t start=esp_timer_get_time(); firstQueue=0;
+    const int64_t start=esp_timer_get_time(); firstQueue=0; replyAtFirstQueue=displayAtSpeech;
     for(size_t pos=0;pos<text.size() && ok;) {
         size_t end=pos; int chars=0;
         while(end<text.size() && chars<16) { unsigned char c=text[end]; size_t len=c<0x80?1:c<0xe0?2:c<0xf0?3:4; if(end+len>text.size()) {ok=false;break;} end+=len; ++chars; }
@@ -151,7 +171,7 @@ static bool echoSpeech(const std::string &text) {
     if(ok) ok=speak_flush();
     int64_t deadline=esp_timer_get_time()+2000000;
     while(ok && M5.Speaker.isPlaying(0)) { if(esp_timer_get_time()>deadline) {ok=false;break;} vTaskDelay(1); }
-    M5.Speaker.stop(0); M5.Speaker.end(); printf("TTS %s elapsed_ms=%lld first_queue_ms=%lld endpoint_to_queue_ms=%lld\n",ok?"DONE":"ERROR",(long long)((esp_timer_get_time()-start)/1000),firstQueue?(long long)((firstQueue-start)/1000):-1LL,(firstQueue&&turnEnd)?(long long)((firstQueue-turnEnd)/1000):-1LL); fflush(stdout); return ok;
+    M5.Speaker.stop(0); M5.Speaker.end(); replyAtFirstQueue=false; printf("TTS %s elapsed_ms=%lld first_queue_ms=%lld endpoint_to_queue_ms=%lld\n",ok?"DONE":"ERROR",(long long)((esp_timer_get_time()-start)/1000),firstQueue?(long long)((firstQueue-start)/1000):-1LL,(firstQueue&&turnEnd)?(long long)((firstQueue-turnEnd)/1000):-1LL); fflush(stdout); return ok;
 }
 
 
@@ -203,15 +223,13 @@ static bool lmReply(const std::string &question, std::string &answer) {
     return ok;
 }
 static void converse(const std::string &question,bool speak) {
-    heardText=question;replyText.clear();
-    show("Thinking...","");
+    displayHeard(question,true);
     std::string reply;
     if(lmReply(question,reply)) {
         replyText=reply;
-        show(speak?"Speaking...":"AI reply","");
-        if(speak) echoSpeech(reply);
+        const bool played=speak?echoSpeech(reply,true):(displayReply(false),true);
         printf("DISPLAY_OK heard_pages=%u reply_pages=%u\n",pagesFor(wrapText(heardText)),pagesFor(wrapText(replyText)));fflush(stdout);
-        show("Press to talk","Ready");
+        show(played?"Press to talk":"Playback error",played?"Ready":"Press again");
     } else {show("Try again","Model error");}
 }
 static void decode(const float *p,int n,bool speak) {
@@ -219,9 +237,9 @@ static void decode(const float *p,int n,bool speak) {
     bool ok=ralomi_open() && ralomi_decode_open(p,n,text,sizeof(text),nullptr,nullptr); ralomi_close();
     if(!ok && lmResident) {releaseLM();printf("ASR_RETRY without resident LM\n");ok=ralomi_open() && ralomi_decode_open(p,n,text,sizeof(text),nullptr,nullptr);ralomi_close();}
     printf("TEXT %s elapsed_ms=%lld %s\n",ok?"OK":"EMPTY",(long long)((esp_timer_get_time()-t)/1000),text); fflush(stdout);
-    if(ok) heardText=text;
     if(ok && speak) converse(text,true);
-    else show("Press to talk","Ready");
+    else if(ok) displayHeard(text,false);
+    else {heardText.clear();replyText.clear();show("Try again","No recognition");}
 }
 static Utterance::Result vadFrames(Utterance &vad,const int16_t *stereo,int begin,int end) {
     auto r=Utterance::Result::More;
