@@ -74,55 +74,46 @@ static const char* stateName(State s) {
 constexpr uint16_t rgb(uint8_t r,uint8_t g,uint8_t b) {
   return ((r&0xf8)<<8)|((g&0xfc)<<3)|(b>>3);
 }
-constexpr uint16_t bg=rgb(8,15,28), head=rgb(23,38,59), rim=rgb(46,74,96);
-constexpr uint16_t light=rgb(171,250,236), pupil=rgb(20,44,54), blush=rgb(234,116,137);
-constexpr uint16_t mouth=rgb(9,17,30), tongue=rgb(240,131,151), soft=rgb(106,190,201);
+// Concept 01 "Soft companion": native 128x128 layout and palette
+// presented to the user in the design gallery. No bitmaps or fonts.
+constexpr uint16_t bg=rgb(6,16,21), head=rgb(20,35,49);
+constexpr uint16_t light=rgb(219,245,230), pupil=rgb(25,58,67);
+constexpr uint16_t blush=rgb(219,128,148), tongue=rgb(231,147,163);
 struct Pose{State state;int gazeX,gazeY,eyeH,open,dot;};
 static bool same(const Pose&a,const Pose&b){
   return a.state==b.state&&a.gazeX==b.gazeX&&a.gazeY==b.gazeY&&a.eyeH==b.eyeH&&a.open==b.open&&a.dot==b.dot;
 }
 template<typename G> static void draw(G& g,const Pose& p){
   g.fillScreen(bg);
-  g.fillRoundRect(5,5,118,118,28,rim);
-  g.fillRoundRect(7,7,114,114,26,head);
-  const uint16_t accent=p.state==State::Listening?rgb(102,204,250):
-      p.state==State::Thinking?rgb(247,207,118):
-      p.state==State::Error?rgb(240,121,132):rgb(140,235,211);
-  g.fillRoundRect(47,11,34,4,2,accent);
-  // Rounded eyes with gently moving pupils; ground the eyes at one height
-  // while blink height changes, which prevents floating eye artifacts.
-  for(int cx: {39,89}) {
-    int y=48-p.eyeH/2;
-    g.fillRoundRect(cx-14,y,28,p.eyeH,std::min(12,p.eyeH/2),light);
-    if(p.eyeH>=15){
-      int px=cx+p.gazeX,py=48+p.gazeY;
-      int r=p.state==State::Listening?7:6;
-      g.fillCircle(px,py,r,pupil);
-      g.fillCircle(px-2,py-2,2,TFT_WHITE);
+  g.fillRoundRect(4,4,120,120,24,head);
+  for(int cx: {37,91}) {
+    if(p.eyeH<=4){
+      g.fillRoundRect(cx-17,54,35,4,2,light);
+    }else{
+      g.fillEllipse(cx,56,18,p.eyeH/2,light);
+      const int px=cx+p.gazeX,py=56+p.gazeY;
+      g.fillEllipse(px,py,8,12,pupil);
+      g.fillEllipse(px-2,py-4,2,3,rgb(255,250,250));
     }
-    if(p.state==State::Thinking)g.fillRoundRect(cx-9,25,18,3,1,soft);
   }
-  // Soft cheeks, not text or status labels.
-  g.fillRoundRect(19,70,17,5,2,blush);
-  g.fillRoundRect(92,70,17,5,2,blush);
+  g.fillEllipse(19,83,9,4,blush);
+  g.fillEllipse(109,83,9,4,blush);
   if(p.state==State::Speaking&&p.open>0){
-    int h=std::max(3,p.open/2),w=9+p.open/5;
-    g.fillEllipse(64,88,w+2,h+2,soft);
-    g.fillEllipse(64,88,w,h,mouth);
-    if(h>=5)g.fillEllipse(64,88+h/2-1,std::max(2,w-4),std::max(2,h/3),tongue);
+    const int h=std::clamp(p.open,5,24);
+    const int w=std::min(32,18+h/2);
+    g.fillRoundRect(64-w/2,97-h/2,w,h,std::min(11,h/2),light);
+    if(h>=10)g.fillEllipse(64,96+h/2-3,std::min(8,w/3),std::min(4,h/5),tongue);
   }else if(p.state==State::Listening){
-    g.fillEllipse(64,87,7,5,soft);g.fillEllipse(64,87,5,3,mouth);
+    g.fillRoundRect(58,89,12,8,4,light);
+    for(int i=0;i<3;++i)g.fillCircle(58+i*7,19,2,i==p.dot?rgb(109,222,255):rgb(69,131,156));
   }else if(p.state==State::Thinking){
-    g.fillRoundRect(56,87,16,4,2,soft);
+    g.fillEllipse(66,94,5,4,light);
+    for(int i=0;i<3;++i)g.fillCircle(58+i*7,19,2,i==p.dot?rgb(255,206,116):rgb(163,135,82));
   }else if(p.state==State::Error){
-    g.fillEllipse(64,92,11,6,soft);g.fillRect(51,92,26,8,head);
+    for(int x=-12;x<=12;++x)g.fillCircle(64+x,96+(x*x)/24,2,blush);
   }else{
-    g.fillEllipse(64,84,13,8,soft);g.fillRect(50,76,28,10,head);
-  }
-  if(p.state==State::Thinking||p.state==State::Listening){
-    for(int i=0;i<3;++i)g.fillCircle(54+i*10,108,(i==p.dot)?3:2,(i==p.dot)?accent:rim);
-  }else{
-    g.fillCircle(64,108,3,accent);
+    // Quadratic-like smile, 24px wide and six pixels deep.
+    for(int x=-12;x<=12;++x)g.fillCircle(64+x,98-(x*x)/24,2,light);
   }
 }
 static void uiTask(void*) {
@@ -132,7 +123,7 @@ static void uiTask(void*) {
   printf("FACE_UI ready sprite=%d frame_target_ms=33\n",int(sprite));fflush(stdout);
   Pose previous{State::Error,99,99,0,0,99};
   uint32_t nextBlink=timeUs()+2500000,blinkEnd=0,lastTick=0;
-  int dynamicPeak=420;
+  int dynamicPeak=220;
   State rendered=State::Error;
   TickType_t wake=xTaskGetTickCount();
   for(;;) {
@@ -141,24 +132,24 @@ static void uiTask(void*) {
     const uint32_t phase=t/150000;
     if(int32_t(t-nextBlink)>=0){blinkEnd=t+115000;nextBlink=t+3100000+(t%1700000);}
     const bool blink=blinkEnd&&int32_t(blinkEnd-t)>0;
-    Pose p{st,0,0,blink?4:31,0,-1};
+    Pose p{st,0,0,blink?4:44,0,-1};
     if(st==State::Idle){p.gazeX=int((t/1400000)%3)-1;p.gazeX*=3;}
-    if(st==State::Listening){p.eyeH=blink?4:36;p.gazeX=(int(phase%5)-2)*2;p.gazeY=1;p.dot=(t/220000)%3;}
-    if(st==State::Thinking){p.gazeY=-5;p.gazeX=((t/300000)%2)?4:-4;p.eyeH=blink?4:28;p.dot=(t/170000)%3;}
+    if(st==State::Listening){p.eyeH=blink?4:46;p.gazeX=(int(phase%5)-2)*2;p.gazeY=1;p.dot=(t/220000)%3;}
+    if(st==State::Thinking){p.gazeY=-8;p.gazeX=((t/300000)%2)?3:1;p.eyeH=blink?4:44;p.dot=(t/170000)%3;}
     if(st==State::Speaking){
       const auto a=snapshot(true);
       uint32_t power=a.framePeak;
       if(a.lastFrame && t-a.lastFrame<42000)power=std::max(power,a.latestPower);
       if(!a.armed||!a.lastVoice||t-a.lastVoice>39000)power=0;
       int rms=int(std::sqrt(float(power))*16.f);
-      dynamicPeak=std::max({420,rms,dynamicPeak-std::max(4,dynamicPeak/22)});
+      dynamicPeak=std::max({220,rms,dynamicPeak-std::max(4,dynamicPeak/22)});
       p.open=power>=voicePower?std::clamp(4+22*rms/dynamicPeak,4,26):0;
       p.gazeX=((t/650000)%2)?1:-1;
       ticks.fetch_add(1,std::memory_order_relaxed);
       if(lastTick)updateMax(maxGap,t-lastTick);
       else firstTick.store(t,std::memory_order_relaxed);
       lastTick=t;
-    }else{dynamicPeak=420;lastTick=0;}
+    }else{dynamicPeak=220;lastTick=0;}
     if(!same(p,previous)){
       const uint32_t a=timeUs();
       if(sprite){draw(canvas,p);canvas.pushSprite(0,0);}
