@@ -486,9 +486,9 @@ static void task(void*) {
     std::vector<int16_t> stereo(cap*2); std::vector<float> mono(cap);
     show("Starting...","Loading AI");
     int64_t ready=esp_timer_get_time(); bool cached=prepareLM();printf("LM_PRELOAD ok=%d elapsed_ms=%lld psram=%u\n",cached,(long long)((esp_timer_get_time()-ready)/1000),(unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));fflush(stdout);
-    show("Offline AI Talk","Speak to talk");
+    show("Offline AI Talk","Press to start");
     printf("UI_MODE face\n");fflush(stdout);
-    ButtonGesture button;AutoCapture autoMic;bool handsFree=true;int64_t resumeAt=0;
+    ButtonGesture button;AutoCapture autoMic;bool handsFree=false;int64_t resumeAt=0;
     motion::Behavior body;motion::Vec accel{};bool imuSample=false;uint32_t lastImu=0,imuCount=0;
     auto imuType=M5.Imu.getType();
     printf("IMU_INIT enabled=%d type=%d\n",M5.Imu.isEnabled(),int(imuType));fflush(stdout);
