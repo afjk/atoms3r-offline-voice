@@ -38,6 +38,11 @@ void asr6_threads(int);
 namespace {
 constexpr int rate=16000, block=4*Utterance::samples, cap=(Utterance::waitFrames+Utterance::maxVoiceFrames+12)*Utterance::samples;
 static int64_t turnEnd=0, firstQueue=0;
+#ifdef ATOM_HANDSFREE_QUIET_BOOT
+static bool quietOutput=true;
+#else
+static bool quietOutput=false;
+#endif
 static RecentDialogue memory;
 static SemanticMemory semantic;
 static nvs_handle_t semanticNvs=0;
@@ -196,6 +201,7 @@ static bool configureMicCodec() {
 static bool echoSpeech(const std::string &text,bool reveal=false,uint8_t volume=120) {
     replyAtFirstQueue=reveal;
     if(text.empty()) return false;
+    if(quietOutput){if(reveal)displayReply(false);printf("TTS MUTED\n");fflush(stdout);return true;}
     face::prepareAudio();
     M5.Mic.end(); if(!M5.Speaker.begin()) return false;
     M5.Speaker.setVolume(volume); if(!unmuteCodec()) { M5.Speaker.end(); return false; }
@@ -321,15 +327,15 @@ static void converse(const std::string &question,bool speak) {
         const bool played=speak?echoSpeech(reply,true):(displayReply(false),true);
         if(played){memory.remember(question,reply);if(speak&&semantic.choose()>=0&&(!lastProactive||esp_timer_get_time()-lastProactive>60000000))proactiveDue=esp_timer_get_time()+25000000;}
         if(textMode){printf("DISPLAY_OK heard_pages=%u reply_pages=%u\n",pagesFor(wrapText(heardText)),pagesFor(wrapText(replyText)));fflush(stdout);}
-        show(played?"Press to talk":"Playback error",played?"Ready":"Press again");
+        show(played?"Offline AI Talk":"Playback error",played?"Speak to talk":"Press again");
     } else show("Try again","Model error");
 }
-static void decode(const float *p,int n,bool speak) {
+static void decode(const float *p,int n,bool speak,bool silentReply=false) {
     char text[512]={}; int64_t t=esp_timer_get_time();
     bool ok=ralomi_open() && ralomi_decode_open(p,n,text,sizeof(text),nullptr,nullptr); ralomi_close();
     if(!ok && lmResident) {releaseLM();printf("ASR_RETRY without resident LM\n");ok=ralomi_open() && ralomi_decode_open(p,n,text,sizeof(text),nullptr,nullptr);ralomi_close();}
     printf("TEXT %s elapsed_ms=%lld %s\n",ok?"OK":"EMPTY",(long long)((esp_timer_get_time()-t)/1000),text); fflush(stdout);
-    if(ok && speak) converse(text,true);
+    if(ok && (speak||silentReply)) converse(text,speak&&!quietOutput);
     else if(ok) displayHeard(text,false);
     else {heardText.clear();replyText.clear();pendingReply.clear();show("Try again","No recognition");}
 }
@@ -338,6 +344,18 @@ static Utterance::Result vadFrames(Utterance &vad,const int16_t *stereo,int begi
     for(int at=begin;at<end && r==Utterance::Result::More;at+=Utterance::samples)
         r=vad.push(stereo+2*at);
     return r;
+}
+static void finishCapture(Utterance &vad,const std::vector<int16_t>&stereo,std::vector<float>&mono,Utterance::Result result,int64_t captureStart,int empty) {
+    int start=vad.firstSample(),count=vad.endSample()-start,pad=vad.padSamples();
+    if(count<640||pad+count>int(mono.size())) {show("Try again","Too short");return;}
+    printf("VAD_END %s elapsed_ms=%d kept_ms=%d wall_ms=%lld queue_empty=%d tail_ms=%d\n",
+      result==Utterance::Result::End?"pause":"limit",vad.analyzedMs(),count*1000/rate,(long long)((turnEnd-captureStart)/1000),empty,vad.analyzedMs()-vad.endSample()*1000/rate+Utterance::tailFrames*20);fflush(stdout);
+    std::fill_n(mono.data(),pad,0.f);
+    conditionForAsr(stereo.data()+start*2,count,mono.data()+pad);
+    count=vad.pause().compact(mono.data()+pad,count);
+    recoverQuietEnd(mono.data(),count+pad);
+    const auto span=asrSpan(mono.data(),count+pad); show("Recognizing...","");
+    decode(span.data,span.samples,true);
 }
 static void micCapture(std::vector<int16_t>& stereo,std::vector<float>& mono) {
     proactiveDue=0;turnEnd=0; heardText.clear();replyText.clear();pendingReply.clear();show("Wait...",""); M5.Speaker.end(); auto mc=M5.Mic.config(); mc.input_channel=m5::input_stereo; mc.sample_rate=rate; M5.Mic.config(mc);
@@ -363,17 +381,91 @@ static void micCapture(std::vector<int16_t>& stereo,std::vector<float>& mono) {
     turnEnd=esp_timer_get_time();M5.Mic.end();
     if(result==Utterance::Result::Silence||!vad.started()) {printf("VAD_END no_speech elapsed_ms=%d\n",vad.analyzedMs());fflush(stdout);show("Try again","No speech");return;}
     if(result==Utterance::Result::Error) {printf("VAD_END error\n");show("MIC ERROR","Press again");return;}
-    int start=vad.firstSample(),count=vad.endSample()-start,pad=vad.padSamples();
-    if(count<640||pad+count>int(mono.size())) {show("Try again","Too short");return;}
-    printf("VAD_END %s elapsed_ms=%d kept_ms=%d wall_ms=%lld queue_empty=%d tail_ms=%d\n",
-      result==Utterance::Result::End?"pause":"limit",vad.analyzedMs(),count*1000/rate,(long long)((turnEnd-captureStart)/1000),empty,vad.analyzedMs()-vad.endSample()*1000/rate+Utterance::tailFrames*20);fflush(stdout);
-    std::fill_n(mono.data(),pad,0.f);
-    conditionForAsr(stereo.data()+start*2,count,mono.data()+pad);
-    count=vad.pause().compact(mono.data()+pad,count);
-    recoverQuietEnd(mono.data(),count+pad);
-    const auto span=asrSpan(mono.data(),count+pad); show("Recognizing...","");
-    decode(span.data,span.samples,true);
+    finishCapture(vad,stereo,mono,result,captureStart,empty);
 }
+// Two independent DMA destination blocks; only copy a completed request.
+// All inference and playback run after the microphone is stopped.
+static EXT_RAM_BSS_ATTR int16_t autoBlocks[2][block*2];
+struct AutoCapture {
+    Utterance vad;
+    bool active=false;
+    int next=0, count=0, warm=0; unsigned quietWindows=0;
+    int64_t startedAt=0, lastBlock=0, retryAt=0;
+    bool queue(int i){return M5.Mic.record(autoBlocks[i],block*2,rate,true);}
+    void stop(){
+        if(active)M5.Mic.end();
+        active=false;
+    }
+    bool resetVad(){vad=Utterance{};vad.automatic();return vad.init();}
+    bool start(){
+        if(active)return true;
+        if(esp_timer_get_time()<retryAt)return false;
+        M5.Speaker.end();
+        auto mc=M5.Mic.config();mc.input_channel=m5::input_stereo;mc.sample_rate=rate;M5.Mic.config(mc);
+        if(!resetVad()||!M5.Mic.begin()||!configureMicCodec()||!queue(0)||!queue(1)){
+            M5.Mic.end();retryAt=esp_timer_get_time()+1500000;printf("AUTO_MIC_ERROR\n");fflush(stdout);return false;
+        }
+        active=true;next=count=0;warm=6;startedAt=lastBlock=esp_timer_get_time();
+        printf("AUTO_READY muted=%d\n",quietOutput);fflush(stdout);return true;
+    }
+    bool speech()const{return active&&vad.started();}
+    // Return true only for a completed, automatically detected utterance.
+    bool tick(std::vector<int16_t>&stereo,std::vector<float>&mono,bool &onset){
+        onset=false;
+        if(!active)return false;
+        size_t pending=M5.Mic.isRecording();
+        if(pending>=2){
+            if(esp_timer_get_time()-lastBlock>900000){stop();retryAt=esp_timer_get_time()+1000000;printf("AUTO_MIC_TIMEOUT\n");fflush(stdout);}
+            return false;
+        }
+        if(count+block>cap){stop();return false;}
+        int16_t *dest=stereo.data()+2*count;
+        std::memcpy(dest,autoBlocks[next],sizeof(autoBlocks[0]));
+        if(!queue(next)){stop();return false;}
+        next^=1;lastBlock=esp_timer_get_time();
+        bool blockPrime=false;
+        if(warm>0){--warm;return false;} // Suppress codec gain/AGC settling.
+        // Use 320ms of stable input to seed the ambient floor. The samples
+        // remain in the history and are evaluated together, not discarded.
+        if(count<4*block){
+            count+=block;
+            if(count<4*block)return false;
+            startedAt=esp_timer_get_time()-int64_t(count)*1000000/rate;
+            vad.calibrate(stereo.data(),count/Utterance::samples);
+            printf("AUTO_CALIBRATE noise=%.1f\n",vad.noiseRms());fflush(stdout);
+            count=0;blockPrime=true;
+        }
+        bool before=vad.started();
+        int consumed=blockPrime?4*block:block;
+        auto result=vadFrames(vad,stereo.data(),count,count+consumed);
+        count+=consumed;
+        if(!before&&vad.started()){
+            onset=true;proactiveDue=0;heardText.clear();replyText.clear();pendingReply.clear();
+            show("Listening...","Speak now");printf("AUTO_VAD_START elapsed_ms=%d noise=%.1f level=%.1f\n",vad.analyzedMs(),vad.noiseRms(),vad.levelRms());fflush(stdout);
+        }
+        if(result==Utterance::Result::Silence){
+#ifdef ATOM_HANDSFREE_QUIET_BOOT
+            printf("AUTO_IDLE windows=%u noise=%.1f pending=%u\n",++quietWindows,vad.noiseRms(),unsigned(pending));fflush(stdout);
+#endif
+            // No utterance in this window: retain the last 400 ms so a
+            // phrase crossing the reset boundary is not cut off.
+            int keep=std::min(count,Utterance::preRollFrames*Utterance::samples);
+            std::memmove(stereo.data(),stereo.data()+2*(count-keep),2*keep*sizeof(int16_t));
+            if(!resetVad()){stop();return false;}
+            vad.calibrate(stereo.data(),keep/Utterance::samples);
+            vadFrames(vad,stereo.data(),0,keep);count=keep;
+            startedAt=esp_timer_get_time()-int64_t(keep)*1000000/rate;return false;
+        }
+        if(result==Utterance::Result::Error){stop();show("MIC ERROR","Auto retry");return false;}
+        if(result!=Utterance::Result::More&&vad.started()){
+            turnEnd=esp_timer_get_time();stop();
+            printf("AUTO_VAD_END\n");fflush(stdout);
+            finishCapture(vad,stereo,mono,result,startedAt,0);return true;
+        }
+        return false;
+    }
+};
+
 static bool readExact(uint8_t *p,size_t n) {size_t done=0;while(done<n){int got=usb_serial_jtag_read_bytes(p+done,n-done,pdMS_TO_TICKS(2000));if(got<=0)return false;done+=got;}return true;}
 static void toggleDisplay() {
     if(!textMode){
@@ -394,19 +486,22 @@ static void task(void*) {
     std::vector<int16_t> stereo(cap*2); std::vector<float> mono(cap);
     show("Starting...","Loading AI");
     int64_t ready=esp_timer_get_time(); bool cached=prepareLM();printf("LM_PRELOAD ok=%d elapsed_ms=%lld psram=%u\n",cached,(long long)((esp_timer_get_time()-ready)/1000),(unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));fflush(stdout);
-    show("Offline AI Talk","Press to talk");
+    show("Offline AI Talk","Speak to talk");
     printf("UI_MODE face\n");fflush(stdout);
-    ButtonGesture button;
+    ButtonGesture button;AutoCapture autoMic;bool handsFree=true;int64_t resumeAt=0;
     motion::Behavior body;motion::Vec accel{};bool imuSample=false;uint32_t lastImu=0,imuCount=0;
     auto imuType=M5.Imu.getType();
     printf("IMU_INIT enabled=%d type=%d\n",M5.Imu.isEnabled(),int(imuType));fflush(stdout);
     auto bodyActivity=[&](){body.activity(uint32_t(esp_timer_get_time()/1000));face::setMotion(body.pose());};
     M5.update();button.resetAfterBusy(M5.BtnA.isPressed());
     auto apply=[&](ButtonGesture::Action action){
-        bodyActivity();
+        autoMic.stop();bodyActivity();
         if(action==ButtonGesture::Action::Toggle) toggleDisplay();
-        else if(action==ButtonGesture::Action::Talk){micCapture(stereo,mono);M5.update();button.resetAfterBusy(M5.BtnA.isPressed());}
-        bodyActivity();
+        else if(action==ButtonGesture::Action::Talk){
+            handsFree=!handsFree;show(handsFree?"Offline AI Talk":"Mic paused",handsFree?"Speak to talk":"Press to resume");
+            printf("HANDS_FREE %d\n",handsFree);fflush(stdout);
+        }
+        resumeAt=esp_timer_get_time()+350000;bodyActivity();
     };
     for(;;){
         M5.update();
@@ -424,10 +519,29 @@ static void task(void*) {
                 if(after.mode==motion::Mode::Sleep)proactiveDue=0;
             }
         }
-        if(proactiveDue&&esp_timer_get_time()>=proactiveDue&&!M5.BtnA.isPressed()){
-            bodyActivity();proactive(true);bodyActivity();M5.update();button.resetAfterBusy(M5.BtnA.isPressed());continue;
+        if(M5.BtnA.isPressed())autoMic.stop();
+        else if(handsFree&&esp_timer_get_time()>=resumeAt){
+            autoMic.start();bool onset=false;
+            if(autoMic.tick(stereo,mono,onset)){
+                bodyActivity();resumeAt=esp_timer_get_time()+350000;
+                M5.update();button.resetAfterBusy(M5.BtnA.isPressed());continue;
+            }
+            if(onset)bodyActivity();
         }
-        uint8_t h[4]; if(usb_serial_jtag_read_bytes(h,1,pdMS_TO_TICKS(20))!=1)continue;
+        if(handsFree&&proactiveDue&&esp_timer_get_time()>=proactiveDue&&!M5.BtnA.isPressed()&&!autoMic.speech()){
+            autoMic.stop();bodyActivity();proactive(!quietOutput);bodyActivity();M5.update();button.resetAfterBusy(M5.BtnA.isPressed());resumeAt=esp_timer_get_time()+350000;continue;
+        }
+        uint8_t h[4]; if(usb_serial_jtag_read_bytes(h,1,pdMS_TO_TICKS(10))!=1)continue;
+        autoMic.stop(); // USB diagnostics share the capture buffers.
+        resumeAt=esp_timer_get_time()+350000;
+        if(h[0]=='H'&&readExact(h+1,2)){
+            if(!memcmp(h,"HFA",3))handsFree=true;
+            else if(!memcmp(h,"HFS",3)){handsFree=false;proactiveDue=0;}
+            else if(!memcmp(h,"HFM",3))quietOutput=true;
+            else if(!memcmp(h,"HFU",3))quietOutput=false;
+            printf("HANDS_FREE %d muted=%d\n",handsFree,quietOutput);fflush(stdout);
+        }
+        else
         if(h[0]=='B' && readExact(h+1,2) && !memcmp(h,"BTN",3)){
             // USB synthetic button trace: exercise the actual reducer and mode
             // dispatch. Does not replace physical switch testing.
@@ -466,14 +580,32 @@ static void task(void*) {
         else if(h[0]=='D' && readExact(h+1,2) && !memcmp(h,"DUO",3)){asr6_threads(2);printf("THREADS 2\n");fflush(stdout);}
         else if(h[0]=='L' && readExact(h+1,2) && !memcmp(h,"LMQ",3)){uint8_t len;if(!readExact(&len,1)||!len)continue;char q[256]={};if(readExact((uint8_t*)q,len)){bodyActivity();converse(q,false);bodyActivity();}}
         else if(h[0]=='T' && readExact(h+1,2) && !memcmp(h,"TTS",3))echoSpeech("こんにちは、こよりです。");
-        else if(h[0]=='R' && readExact(h+1,3) && (!memcmp(h,"RLMA",4)||!memcmp(h,"RLME",4))){
+        else if(h[0]=='R' && readExact(h+1,3) && (!memcmp(h,"RLMA",4)||!memcmp(h,"RLME",4)||!memcmp(h,"RLMV",4))){
             uint8_t z[5];if(!readExact(z,5))continue;unsigned n=z[0]|(z[1]<<8)|(z[2]<<16)|(z[3]<<24); if(n<640||n>cap)continue;
             if(!readExact((uint8_t*)stereo.data(),n*2))continue;
             printf("USB_CRC %08lx samples=%u\n",(unsigned long)esp_rom_crc32_le(0,(const uint8_t*)stereo.data(),n*2),n);fflush(stdout);
-            for(unsigned j=0;j<n;++j)mono[j]=stereo[j]/32768.f;
-            turnEnd=esp_timer_get_time();
-            decode(mono.data(),n,h[3]=='E');
+            if(h[3]=='V'){
+                // Silent diagnostic: duplicate PCM to stereo and exercise the
+                // same endpoint detector and captured-audio inference path.
+                for(unsigned j=n;j>0;--j){int16_t x=stereo[j-1];stereo[2*(j-1)]=stereo[2*(j-1)+1]=x;}
+                Utterance probe;probe.automatic();auto result=Utterance::Result::More;
+                bool before=quietOutput;quietOutput=true;
+                if(probe.init()){
+                    probe.calibrate(stereo.data(),std::min<int>(4,n/Utterance::samples));
+                    for(unsigned pos=0;pos+Utterance::samples<=n&&result==Utterance::Result::More;pos+=Utterance::samples)result=probe.push(stereo.data()+2*pos);
+                    printf("AUTO_PROBE onset=%d result=%d kept=%d\n",probe.started(),int(result),probe.endSample()-probe.firstSample());fflush(stdout);
+                    if(probe.started()&&(result==Utterance::Result::End||result==Utterance::Result::Limit)){
+                        turnEnd=esp_timer_get_time();finishCapture(probe,stereo,mono,result,turnEnd,0);
+                    }
+                }
+                quietOutput=before;
+            }else{
+                for(unsigned j=0;j<n;++j)mono[j]=stereo[j]/32768.f;
+                turnEnd=esp_timer_get_time();
+                decode(mono.data(),n,h[3]=='E');
+            }
         }
+        resumeAt=esp_timer_get_time()+350000;
         M5.update();button.resetAfterBusy(M5.BtnA.isPressed());
     }
 }
