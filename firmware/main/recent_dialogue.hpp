@@ -39,6 +39,7 @@ public:
         }
         return {Use::None,next};
     }
+    static std::string normalized(const std::string&s){return withoutEnd(kana(s));}
     static const char* kind(Use u){
         switch(u){case Use::Context:return "context";case Use::RecallUser:return "recall_user";case Use::RecallAssistant:return "recall_assistant";case Use::NoHistory:return "no_history";default:return "none";}
     }

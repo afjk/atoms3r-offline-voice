@@ -17,6 +17,9 @@ extern "C" {
 #include "efont_kana.h"
 #include "button_gesture.hpp"
 #include "recent_dialogue.hpp"
+#include "semantic_memory.hpp"
+#include "nvs_flash.h"
+#include "nvs.h"
 #include "esp_partition.h"
 #include "esp_attr.h"
 #include "esp_heap_caps.h"
@@ -36,6 +39,35 @@ namespace {
 constexpr int rate=16000, block=4*Utterance::samples, cap=(Utterance::waitFrames+Utterance::maxVoiceFrames+12)*Utterance::samples;
 static int64_t turnEnd=0, firstQueue=0;
 static RecentDialogue memory;
+static SemanticMemory semantic;
+static nvs_handle_t semanticNvs=0;
+static bool semanticReady=false;
+static int64_t proactiveDue=0,lastProactive=0;
+static void semanticInit(){
+    esp_err_t err=nvs_flash_init(); // Never erase the factory/settings partition.
+    nvs_stats_t stats{};
+    if(err==ESP_OK)err=nvs_get_stats(nullptr,&stats);
+    if(err==ESP_OK)err=nvs_open("localmind",NVS_READWRITE,&semanticNvs);
+    if(err==ESP_OK){
+        SemanticMemory::Data d{};size_t n=sizeof(d);
+        err=nvs_get_blob(semanticNvs,"v1",&d,&n);
+        if(err==ESP_ERR_NVS_NOT_FOUND){semanticReady=true;err=ESP_OK;}
+        else if(err==ESP_OK&&n==sizeof(d)&&semantic.load(d))semanticReady=true;
+        // A corrupted/version-mismatched record is not overwritten silently.
+    }
+    printf("SEM_INIT persistent=%d err=%d free_entries=%u record=%u\n",semanticReady,(int)err,(unsigned)stats.free_entries,(unsigned)sizeof(semantic.data));fflush(stdout);
+}
+static bool semanticSave(){
+    if(!semanticReady)return false;
+    esp_err_t err=nvs_set_blob(semanticNvs,"v1",&semantic.data,sizeof(semantic.data));
+    if(err==ESP_OK)err=nvs_commit(semanticNvs);
+    printf("SEM_SAVE ok=%d err=%d\n",err==ESP_OK,(int)err);fflush(stdout);return err==ESP_OK;
+}
+static void semanticStatus(){
+    printf("SEM_STATUS persistent=%d name=%s evidence=%u\n",semanticReady,semantic.data.name,(unsigned)semantic.data.nameEvidence);
+    for(const auto&t:semantic.data.topics)if(t.text[0])printf("SEM_TOPIC text=%s weight=%d evidence=%u offered=%u\n",t.text,(int)t.weight,(unsigned)t.evidence,(unsigned)t.offered);
+    printf("SEM_DONE\n");fflush(stdout);
+}
 static const lgfx::U8g2font kanaFont(efont_kana_12);
 static std::string heardText,replyText,pendingReply,uiStatus,uiHint;
 static bool textMode=false;
@@ -161,12 +193,12 @@ static bool configureMicCodec() {
     sw.restore(); return ok;
 }
 
-static bool echoSpeech(const std::string &text,bool reveal=false) {
+static bool echoSpeech(const std::string &text,bool reveal=false,uint8_t volume=120) {
     replyAtFirstQueue=reveal;
     if(text.empty()) return false;
     face::prepareAudio();
     M5.Mic.end(); if(!M5.Speaker.begin()) return false;
-    M5.Speaker.setVolume(120); if(!unmuteCodec()) { M5.Speaker.end(); return false; }
+    M5.Speaker.setVolume(volume); if(!unmuteCodec()) { M5.Speaker.end(); return false; }
     static koyori::Voice voice; bool ok=true; speak_slot=0; speak_used=0;
     const int64_t start=esp_timer_get_time(); firstQueue=0;
     for(size_t pos=0;pos<text.size() && ok;) {
@@ -249,13 +281,36 @@ static bool lmReply(const std::string &question, std::string &answer,bool contex
     if(ok) answer=response;
     return ok;
 }
+static void proactive(bool speak){
+    proactiveDue=0;
+    int i=semantic.choose();
+    if(i<0){printf("PROACTIVE none\n");fflush(stdout);return;}
+    std::string topic=semantic.topic(i),reply;
+    // The small single-turn model generates a candidate from the known
+    // interest. Never fabricate a remembered event; fall back to a relevant
+    // open question if the candidate loses the selected subject.
+    bool generated=lmReply(topic+"がすき",reply)&&reply.find(topic)!=std::string::npos;
+    if(!generated)reply=topic+"のはなし、もっときかせて。";
+    printf("PROACTIVE mode=%s topic=%s reply=%s\n",generated?"llm":"grounded",topic.c_str(),reply.c_str());fflush(stdout);
+    if(speak){
+        displayHeard("",true);pendingReply=reply;
+        if(!echoSpeech(reply,true,35)){show("Playback error","Press again");return;}
+        show("Press to talk","Ready");
+        lastProactive=esp_timer_get_time();
+    }
+    semantic.offered(i);semanticSave();
+}
 static void converse(const std::string &question,bool speak) {
     displayHeard(question,true);
     std::string reply;
+    if(semantic.observe(question))semanticSave();
     auto p=memory.plan(question);
     printf("MEMORY use=%s available=%d\n",RecentDialogue::kind(p.use),memory.available());fflush(stdout);
     bool ok=false;
-    if(p.use==RecentDialogue::Use::RecallUser||p.use==RecentDialogue::Use::RecallAssistant||p.use==RecentDialogue::Use::NoHistory){
+    auto remembered=semantic.answer(question);
+    if(!remembered.empty()){
+        reply=remembered;ok=true;printf("SEM_REPLY %s\n",reply.c_str());fflush(stdout);
+    }else if(p.use==RecentDialogue::Use::RecallUser||p.use==RecentDialogue::Use::RecallAssistant||p.use==RecentDialogue::Use::NoHistory){
         reply=p.text;ok=true;printf("MEMORY_REPLY %s\n",reply.c_str());fflush(stdout);
     }else if(p.use==RecentDialogue::Use::Context){
         ok=lmReply(p.text,reply,true);
@@ -264,7 +319,7 @@ static void converse(const std::string &question,bool speak) {
     if(ok) {
         pendingReply=reply;
         const bool played=speak?echoSpeech(reply,true):(displayReply(false),true);
-        if(played)memory.remember(question,reply);
+        if(played){memory.remember(question,reply);if(speak&&semantic.choose()>=0&&(!lastProactive||esp_timer_get_time()-lastProactive>60000000))proactiveDue=esp_timer_get_time()+25000000;}
         if(textMode){printf("DISPLAY_OK heard_pages=%u reply_pages=%u\n",pagesFor(wrapText(heardText)),pagesFor(wrapText(replyText)));fflush(stdout);}
         show(played?"Press to talk":"Playback error",played?"Ready":"Press again");
     } else show("Try again","Model error");
@@ -285,7 +340,7 @@ static Utterance::Result vadFrames(Utterance &vad,const int16_t *stereo,int begi
     return r;
 }
 static void micCapture(std::vector<int16_t>& stereo,std::vector<float>& mono) {
-    turnEnd=0; heardText.clear();replyText.clear();pendingReply.clear();show("Wait...",""); M5.Speaker.end(); auto mc=M5.Mic.config(); mc.input_channel=m5::input_stereo; mc.sample_rate=rate; M5.Mic.config(mc);
+    proactiveDue=0;turnEnd=0; heardText.clear();replyText.clear();pendingReply.clear();show("Wait...",""); M5.Speaker.end(); auto mc=M5.Mic.config(); mc.input_channel=m5::input_stereo; mc.sample_rate=rate; M5.Mic.config(mc);
     std::fill(stereo.begin(),stereo.end(),0);
     Utterance vad; if(!vad.init() || !M5.Mic.begin() || !configureMicCodec()) { M5.Mic.end(); show("MIC ERROR","Press again"); return; }
     auto queue=[&](int off) {return off+block<=cap && M5.Mic.record(stereo.data()+2*off,2*block,rate,true);};
@@ -334,6 +389,7 @@ static void toggleDisplay() {
     printf("UI_MODE %s\n",textMode?"text":"face");fflush(stdout);
 }
 static void task(void*) {
+    semanticInit();
     printf("CHIBITALK BOOT model=%d PSRAM=%u\n",asr6_warmup(),(unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM)); fflush(stdout);
     std::vector<int16_t> stereo(cap*2); std::vector<float> mono(cap);
     show("Starting...","Loading AI");
@@ -350,7 +406,10 @@ static void task(void*) {
         M5.update();
         if(textMode)tickTranscript();
         auto action=button.update(M5.BtnA.isPressed(),uint32_t(esp_timer_get_time()/1000));
-        if(action!=ButtonGesture::Action::None){apply(action);continue;}
+        if(action!=ButtonGesture::Action::None){proactiveDue=0;apply(action);continue;}
+        if(proactiveDue&&esp_timer_get_time()>=proactiveDue&&!M5.BtnA.isPressed()){
+            proactive(true);M5.update();button.resetAfterBusy(M5.BtnA.isPressed());continue;
+        }
         uint8_t h[4]; if(usb_serial_jtag_read_bytes(h,1,pdMS_TO_TICKS(20))!=1)continue;
         if(h[0]=='B' && readExact(h+1,2) && !memcmp(h,"BTN",3)){
             // USB synthetic button trace: exercise the actual reducer and mode
@@ -361,7 +420,12 @@ static void task(void*) {
             for(unsigned t=0;t<len;t+=20)apply(simulated.update(true,t));
             apply(simulated.update(false,len));
         }
-        else if(h[0]=='C' && readExact(h+1,2) && !memcmp(h,"CLR",3)){memory.clear();printf("MEMORY_CLEARED\n");fflush(stdout);}
+        else if(h[0]=='S' && readExact(h+1,2) && !memcmp(h,"SEM",3))semanticStatus();
+        else if(h[0]=='N' && readExact(h+1,2) && !memcmp(h,"NXT",3))proactive(false);
+        else if(h[0]=='C' && readExact(h+1,2)){
+            if(!memcmp(h,"CLR",3)){memory.clear();printf("MEMORY_CLEARED\n");fflush(stdout);}
+            else if(!memcmp(h,"CLM",3)){semantic.clear();proactiveDue=0;semanticSave();printf("SEM_CLEARED\n");fflush(stdout);}
+        }
         else if(h[0]=='M' && readExact(h+1,2) && !memcmp(h,"MIC",3))micCapture(stereo,mono);
         else if(h[0]=='I' && readExact(h+1,3) && !memcmp(h,"INFO",4)){printf("READY model=%d psram=%u internal=%u ui=%s\n",asr6_warmup(),(unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),textMode?"text":"face");fflush(stdout);}
         else if(h[0]=='O' && readExact(h+1,2) && !memcmp(h,"ONE",3)){asr6_threads(1);printf("THREADS 1\n");fflush(stdout);}
