@@ -397,18 +397,35 @@ static void task(void*) {
     show("Offline AI Talk","Press to talk");
     printf("UI_MODE face\n");fflush(stdout);
     ButtonGesture button;
+    motion::Behavior body;motion::Vec accel{};bool imuSample=false;uint32_t lastImu=0,imuCount=0;
+    auto imuType=M5.Imu.getType();
+    printf("IMU_INIT enabled=%d type=%d\n",M5.Imu.isEnabled(),int(imuType));fflush(stdout);
+    auto bodyActivity=[&](){body.activity(uint32_t(esp_timer_get_time()/1000));face::setMotion(body.pose());};
     M5.update();button.resetAfterBusy(M5.BtnA.isPressed());
     auto apply=[&](ButtonGesture::Action action){
+        bodyActivity();
         if(action==ButtonGesture::Action::Toggle) toggleDisplay();
         else if(action==ButtonGesture::Action::Talk){micCapture(stereo,mono);M5.update();button.resetAfterBusy(M5.BtnA.isPressed());}
+        bodyActivity();
     };
     for(;;){
         M5.update();
         if(textMode)tickTranscript();
-        auto action=button.update(M5.BtnA.isPressed(),uint32_t(esp_timer_get_time()/1000));
+        uint32_t now=uint32_t(esp_timer_get_time()/1000);
+        auto action=button.update(M5.BtnA.isPressed(),now);
         if(action!=ButtonGesture::Action::None){proactiveDue=0;apply(action);continue;}
+        if(M5.Imu.isEnabled()&&now-lastImu>=40){
+            lastImu=now;
+            if(M5.Imu.getAccel(&accel.x,&accel.y,&accel.z)){
+                imuSample=true;++imuCount;
+                motion::Pose before=body.pose(),after=body.sample(now,accel);
+                face::setMotion(after);
+                if(before.mode!=after.mode){printf("IMU_REACTION state=%s samples=%lu delta=%.3f\n",motion::name(after.mode),(unsigned long)imuCount,body.delta());fflush(stdout);}
+                if(after.mode==motion::Mode::Sleep)proactiveDue=0;
+            }
+        }
         if(proactiveDue&&esp_timer_get_time()>=proactiveDue&&!M5.BtnA.isPressed()){
-            proactive(true);M5.update();button.resetAfterBusy(M5.BtnA.isPressed());continue;
+            bodyActivity();proactive(true);bodyActivity();M5.update();button.resetAfterBusy(M5.BtnA.isPressed());continue;
         }
         uint8_t h[4]; if(usb_serial_jtag_read_bytes(h,1,pdMS_TO_TICKS(20))!=1)continue;
         if(h[0]=='B' && readExact(h+1,2) && !memcmp(h,"BTN",3)){
@@ -426,11 +443,28 @@ static void task(void*) {
             if(!memcmp(h,"CLR",3)){memory.clear();printf("MEMORY_CLEARED\n");fflush(stdout);}
             else if(!memcmp(h,"CLM",3)){semantic.clear();proactiveDue=0;semanticSave();printf("SEM_CLEARED\n");fflush(stdout);}
         }
-        else if(h[0]=='M' && readExact(h+1,2) && !memcmp(h,"MIC",3))micCapture(stereo,mono);
-        else if(h[0]=='I' && readExact(h+1,3) && !memcmp(h,"INFO",4)){printf("READY model=%d psram=%u internal=%u ui=%s\n",asr6_warmup(),(unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),textMode?"text":"face");fflush(stdout);}
+        else if(h[0]=='M' && readExact(h+1,2) && !memcmp(h,"MIC",3)){bodyActivity();micCapture(stereo,mono);bodyActivity();}
+        else if(h[0]=='I' && readExact(h+1,3)){
+            if(!memcmp(h,"INFO",4)){printf("READY model=%d psram=%u internal=%u ui=%s\n",asr6_warmup(),(unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),textMode?"text":"face");fflush(stdout);}
+            else if(!memcmp(h,"IMUS",4)){auto p=body.pose();printf("IMU_STATUS valid=%d type=%d samples=%lu x=%.4f y=%.4f z=%.4f norm=%.4f state=%s gaze=%d,%d\n",imuSample&&body.valid(),int(imuType),(unsigned long)imuCount,accel.x,accel.y,accel.z,motion::length(accel),motion::name(p.mode),p.gazeX,p.gazeY);fflush(stdout);}
+            else if(!memcmp(h,"IMUT",4)){
+                // Deterministic simulated sensor trace using the same reducer
+                // and face renderer; not a measurement of actual motion.
+                motion::Behavior probe;unsigned pass=0;
+                auto verify=[&](motion::Mode expected){auto p=probe.pose();if(p.mode==expected)++pass;face::setMotion(p);printf("IMU_SIM expected=%s actual=%s\n",motion::name(expected),motion::name(p.mode));fflush(stdout);vTaskDelay(pdMS_TO_TICKS(200));};
+                probe.sample(0,{0,0,1});
+                for(uint32_t t=40;t<=30000;t+=40)probe.sample(t,{0,0,1});
+                verify(motion::Mode::Sleep);
+                probe.sample(30040,{.26f,0,.96f});verify(motion::Mode::Awake);
+                for(uint32_t t=30080;t<=31600;t+=40)probe.sample(t,{.3f,0,.95f});
+                verify(motion::Mode::Idle);
+                probe.sample(31640,{1,0,1});probe.sample(31680,{.8f,0,1});probe.sample(31720,{-.9f,0,1});verify(motion::Mode::Surprise);
+                bodyActivity();printf("IMU_SIM_DONE pass=%u total=4\n",pass);fflush(stdout);
+            }
+        }
         else if(h[0]=='O' && readExact(h+1,2) && !memcmp(h,"ONE",3)){asr6_threads(1);printf("THREADS 1\n");fflush(stdout);}
         else if(h[0]=='D' && readExact(h+1,2) && !memcmp(h,"DUO",3)){asr6_threads(2);printf("THREADS 2\n");fflush(stdout);}
-        else if(h[0]=='L' && readExact(h+1,2) && !memcmp(h,"LMQ",3)){uint8_t len;if(!readExact(&len,1)||!len)continue;char q[256]={};if(readExact((uint8_t*)q,len))converse(q,false);}
+        else if(h[0]=='L' && readExact(h+1,2) && !memcmp(h,"LMQ",3)){uint8_t len;if(!readExact(&len,1)||!len)continue;char q[256]={};if(readExact((uint8_t*)q,len)){bodyActivity();converse(q,false);bodyActivity();}}
         else if(h[0]=='T' && readExact(h+1,2) && !memcmp(h,"TTS",3))echoSpeech("こんにちは、こよりです。");
         else if(h[0]=='R' && readExact(h+1,3) && (!memcmp(h,"RLMA",4)||!memcmp(h,"RLME",4))){
             uint8_t z[5];if(!readExact(z,5))continue;unsigned n=z[0]|(z[1]<<8)|(z[2]<<16)|(z[3]<<24); if(n<640||n>cap)continue;

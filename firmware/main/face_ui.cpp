@@ -15,6 +15,7 @@
 namespace {
 using face::State;
 static std::atomic<uint32_t> requested{uint32_t(State::Idle)};
+static std::atomic<uint32_t> motionPose{(8u<<8)|(8u<<16)};
 static std::atomic<bool> visible{true},visibleAck{true};
 // ESP32-S3's C++ atomics are not guaranteed lock-free. Keep ISR/task
 // exchange in DRAM under a FreeRTOS spinlock instead of using libatomic.
@@ -80,9 +81,9 @@ constexpr uint16_t rgb(uint8_t r,uint8_t g,uint8_t b) {
 constexpr uint16_t bg=rgb(6,16,21), head=rgb(20,35,49);
 constexpr uint16_t light=rgb(219,245,230), pupil=rgb(25,58,67);
 constexpr uint16_t blush=rgb(219,128,148), tongue=rgb(231,147,163);
-struct Pose{State state;int gazeX,gazeY,eyeH,open,dot;};
+struct Pose{State state;int gazeX,gazeY,eyeH,open,dot;motion::Mode motion=motion::Mode::Idle;};
 static bool same(const Pose&a,const Pose&b){
-  return a.state==b.state&&a.gazeX==b.gazeX&&a.gazeY==b.gazeY&&a.eyeH==b.eyeH&&a.open==b.open&&a.dot==b.dot;
+  return a.state==b.state&&a.gazeX==b.gazeX&&a.gazeY==b.gazeY&&a.eyeH==b.eyeH&&a.open==b.open&&a.dot==b.dot&&a.motion==b.motion;
 }
 template<typename G> static void draw(G& g,const Pose& p){
   g.fillScreen(bg);
@@ -110,6 +111,11 @@ template<typename G> static void draw(G& g,const Pose& p){
   }else if(p.state==State::Thinking){
     g.fillEllipse(66,94,5,4,light);
     for(int i=0;i<3;++i)g.fillCircle(58+i*7,19,2,i==p.dot?rgb(255,206,116):rgb(163,135,82));
+  }else if(p.motion==motion::Mode::Sleep){
+    g.fillRoundRect(58,96,12,3,1,light);
+    g.fillRoundRect(97,25,10,2,1,light);g.drawLine(106,25,98,35,light);g.fillRoundRect(97,35,10,2,1,light);
+  }else if(p.motion==motion::Mode::Surprise){
+    g.fillEllipse(64,95,10,12,light);g.fillEllipse(64,95,6,7,head);
   }else if(p.state==State::Error){
     for(int x=-12;x<=12;++x)g.fillCircle(64+x,96+(x*x)/24,2,blush);
   }else{
@@ -144,7 +150,14 @@ static void uiTask(void*) {
     if(int32_t(t-nextBlink)>=0){blinkEnd=t+115000;nextBlink=t+3100000+(t%1700000);}
     const bool blink=blinkEnd&&int32_t(blinkEnd-t)>0;
     Pose p{st,0,0,blink?4:44,0,-1};
-    if(st==State::Idle){p.gazeX=int((t/1400000)%3)-1;p.gazeX*=3;}
+    if(st==State::Idle){
+      uint32_t m=motionPose.load(std::memory_order_relaxed);p.motion=motion::Mode(m&255);
+      p.gazeX=int((m>>8)&255)-8;p.gazeY=int((m>>16)&255)-8;
+      if(p.motion==motion::Mode::Sleep){p.eyeH=4;p.gazeX=p.gazeY=0;}
+      else if(p.motion==motion::Mode::Surprise){p.eyeH=48;p.gazeX=p.gazeY=0;}
+      else if(p.motion==motion::Mode::Awake){p.eyeH=46;}
+      else if(!p.gazeX&&!p.gazeY){p.gazeX=(int((t/1400000)%3)-1)*3;}
+    }
     if(st==State::Listening){p.eyeH=blink?4:46;p.gazeX=(int(phase%5)-2)*2;p.gazeY=1;p.dot=(t/220000)%3;}
     if(st==State::Thinking){p.gazeY=-8;p.gazeX=((t/300000)%2)?3:1;p.eyeH=blink?4:44;p.dot=(t/170000)%3;}
     if(st==State::Speaking){
@@ -182,6 +195,7 @@ static void uiTask(void*) {
         }
         rendered=st;
       }
+      if(p.motion!=previous.motion){printf("FACE_MOTION state=%s t_ms=%lu\n",motion::name(p.motion),(unsigned long)(end/1000));fflush(stdout);}
       previous=p;
     }
     vTaskDelayUntil(&wake,pdMS_TO_TICKS(33));
@@ -214,6 +228,10 @@ void set(State state){
   if(requested.exchange(uint32_t(state),std::memory_order_relaxed)!=uint32_t(state)){
     printf("FACE_STATE state=%s t_ms=%lu\n",stateName(state),(unsigned long)(timeUs()/1000));fflush(stdout);
   }
+}
+void setMotion(motion::Pose p){
+  const uint32_t packed=uint32_t(p.mode)|(uint32_t(int(p.gazeX)+8)<<8)|(uint32_t(int(p.gazeY)+8)<<16);
+  motionPose.store(packed,std::memory_order_relaxed);
 }
 void prepareAudio(){
   portENTER_CRITICAL(&audioMux);audio=AudioStats{};portEXIT_CRITICAL(&audioMux);
