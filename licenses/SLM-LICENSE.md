@@ -44,3 +44,7 @@ v0.6.0 の model.bin は下記の7回目の追加学習を反映した 3,074,496
 [反復回数を選ぶ版](conversation10/)では前版から共有層を引き継ぎ、反復ごとの埋め込み、補正用の重みと回数の判定器を追加し、体調や会話の誘いと断りの例で追加学習しました。対話モデルとその出力から更新した先読み表は同じ CC BY-SA 4.0 です。
 
 [追加反復を最大4回にした版](conversation11/)では、前版に体調の変化や会話の誘いなどの例を加え、補正層と反復の判定器を学習しました。モデルは引き続き CC BY-SA 4.0 です。
+
+## AtomS3R 向け混合量子化（2026-12-28）
+
+このリポジトリの `tools/quantize_dialogue.py --mixed4` は、[StackChan Offline Talk v0.8.1](https://github.com/ochisamu/stackchan-offline-talk/releases/tag/v0.8.1) の W8 モデル（SHA-256: `65afe1b36f683bc6d105b2fe5f9e77ba409225ebe3c611a5c0e6dd804fbb1310`）に対する再量子化・可逆格納の派生です。埋め込み、第0〜2ブロック、適応ルーティングを4bit、第3ブロックを3bit相当に変更しました。学習・語彙は変更していません。生成される `model-mixed4.zlib` は CC BY-SA 4.0 の条件を継承し、リポジトリに実データは含めません。

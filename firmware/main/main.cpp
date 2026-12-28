@@ -290,9 +290,9 @@ static bool prepareLM() {
     if(!lmBlob) {esp_partition_munmap(handle);printf("LM_ERROR allocation\n");return false;}
     size_t out=0;
     if(esp_rom_crc32_le(0,(const uint8_t*)src,LM_COMPRESSED_BYTES)==LM_COMPRESSED_CRC)
-        out=tinfl_decompress_mem_to_mem(lmBlob,LM_RAW_BYTES,src,LM_COMPRESSED_BYTES,TINFL_FLAG_PARSE_ZLIB_HEADER);
+        out=tinfl_decompress_mem_to_mem(lmBlob,LM_PACKED_BYTES,src,LM_COMPRESSED_BYTES,TINFL_FLAG_PARSE_ZLIB_HEADER);
     esp_partition_munmap(handle);
-    lmResident=out==LM_RAW_BYTES?klm_open(lmBlob,LM_RAW_BYTES):nullptr;
+    lmResident=out==LM_PACKED_BYTES && lm_unpack_inplace((uint8_t*)lmBlob,LM_RAW_BYTES,out)?klm_open(lmBlob,LM_RAW_BYTES):nullptr;
     if(!lmResident) {releaseLM();printf("LM_ERROR load %zu\n",out);return false;}
     return true;
 }

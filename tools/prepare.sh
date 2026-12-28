@@ -37,8 +37,8 @@ if [ ! -f "$cache/dialogue/model.bin" ]; then
   unzip -p "$cache/dialogue/k151.zip" model.bin > "$cache/dialogue/model.bin"
 fi
 verify "$cache/dialogue/model.bin" 65afe1b36f683bc6d105b2fe5f9e77ba409225ebe3c611a5c0e6dd804fbb1310
-"$python_bin" tools/quantize_dialogue.py "$cache/dialogue/model.bin" models/model-q3.zlib
-verify models/model-q3.zlib 5c0e0600ea121dcac68d9e5485f1ea23263f5b7983cdd77e41dab64994d6ec43
+"$python_bin" tools/quantize_dialogue.py "$cache/dialogue/model.bin" models/model-mixed4.zlib --mixed4 --verify-header firmware/main/lm_model.h
+verify models/model-mixed4.zlib 4ac96ca6c4d475cc2af4166f0f3f96f1678377c6ab305e2af2657c44982c0b1a
 koyori_rev=ae6da0502c52b38479ec8a2324d95fcfffc4cb04
 if [ ! -e firmware/Koyori ]; then
   mkdir -p "$cache/koyori"
